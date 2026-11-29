@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { fetchRunEvents } from "../api/client";
 import { AttemptEvidence } from "./AttemptEvidence";
 import { ReplayMilestoneOverview } from "./ReplayMilestoneOverview";
+import { SpecVersionHistory } from "./SpecVersionHistory";
 import { useT } from "../i18n";
 import { statusMeta } from "../lib/labels";
 import { publicActor, publicId } from "../lib/evidenceId";
@@ -39,6 +40,7 @@ export function ReplayDialog({ runId, horizon, liveSeq, initialSeq, onExit }: {
   }, [runId, horizon, initialSeq, request]);
   const tasks = useMemo(() => index?.tasksAt(cursor) ?? [], [index, cursor]);
   const exportThrough = raw ? cursor : horizon;
+  const versions = useMemo(() => index?.specVersionsAt(exportThrough), [index, exportThrough]);
   const groups = useMemo(() => index?.categoriesAt(horizon), [index, horizon]);
   const incidents = useMemo(() => index?.incidentsAt(horizon) ?? [], [index, horizon]);
   function openSource(seq: number) {
@@ -131,6 +133,7 @@ export function ReplayDialog({ runId, horizon, liveSeq, initialSeq, onExit }: {
               </button>)}
             </div>
           </div>
+          {versions && <SpecVersionHistory history={versions} through={exportThrough} onEvent={openSource} />}
           <div id="replay-source" hidden={!raw}>{raw && <>
           <section className="replay-controls" aria-label={t("回放位置")}>
             <div className="replay-row">

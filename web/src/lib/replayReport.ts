@@ -1,6 +1,7 @@
 import type { useT } from "../i18n";
 import { publicId } from "./evidenceId";
 import type { MilestoneCategory } from "./replayMilestones";
+import { versionDecisionLabels, versionLabels, type SavedVersion, type VersionApproval } from "./specVersions";
 import type { indexReplay } from "./taskReplay";
 
 type Translate = ReturnType<typeof useT>;
@@ -40,6 +41,7 @@ export function buildReplayReport(runId: string, cursor: number, index: ReplayIn
     covered_range: cursor ? { first_event_seq: 1, last_event_seq: cursor } : null,
     milestones,
     incidents,
+    spec_versions: index.specVersionsAt(cursor),
   };
 }
 
@@ -52,6 +54,11 @@ function markdownText(value: string) {
 
 function markdownNote(note: ReturnType<typeof reportNote>) {
   return `#${note.event_seq} ${markdownText(note.label)}${note.actor ? ` · \`${note.actor}\`` : ""}`;
+}
+
+function versionMetadata(record: SavedVersion | VersionApproval) {
+  return [record.artifact_id, record.content_hash, record.actor, record.created_at]
+    .filter(Boolean).map(value => "`" + value + "`").join(" · ");
 }
 
 function reportMarkdown(report: ReplayReport, t: Translate): string {
@@ -76,6 +83,22 @@ function reportMarkdown(report: ReplayReport, t: Translate): string {
     lines.push(`- ${task}${attempt} · ${markdownNote(item.failure)}${summary}`);
     for (const note of [item.intervention, item.retry]) if (note) lines.push(`  - ${markdownNote(note)}`);
     lines.push(`  - ${item.resolution ? markdownNote(item.resolution) : markdownText(item.outcome_label)}`);
+  }
+  lines.push("", "## " + t("规格版本追溯"), "");
+  const { versions, unlinked_approvals: unlinked } = report.spec_versions;
+  if (!versions.length && !unlinked.length) lines.push(t("此时尚无规格版本或相关审批记录。"));
+  for (const saved of versions) {
+    const version = saved.version === undefined ? t("版本号未记录") : "v" + saved.version;
+    const source = "- #" + saved.event_seq + " " + t(versionLabels[saved.target]) + " · " + version;
+    lines.push([source, versionMetadata(saved)].filter(Boolean).join(" · "));
+    for (const approval of saved.approvals) {
+      lines.push("  - " + markdownNote({ ...approval, actor: approval.actor, label: t(versionDecisionLabels[approval.decision]) }) +
+        (approval.created_at ? " · `" + approval.created_at + "`" : ""));
+    }
+  }
+  for (const approval of unlinked) {
+    lines.push(["- " + markdownNote({ ...approval, label: t(versionDecisionLabels[approval.decision]), actor: undefined }),
+      t(versionLabels[approval.target]), t("保存记录未匹配"), versionMetadata(approval)].filter(Boolean).join(" · "));
   }
   return lines.join("\n") + "\n";
 }

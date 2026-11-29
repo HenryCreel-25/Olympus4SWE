@@ -96,6 +96,85 @@ def browser():
             launched.close()
 
 
+def test_spec_version_history_matches_prior_saves_and_exports_at_the_cursor(workbench, browser):
+    store, run_id, url = workbench
+    spec_id = "spec-version-evidence"
+    older = "sha256:" + "a" * 64
+    newer = "sha256:" + "b" * 64
+    fake_key = "sk-fixture-private-version"
+
+    def record(kind, actor="fixture-approver", **payload):
+        return store.append_event(
+            run_id=run_id, stage="align", actor=actor, event_type=kind, payload=payload,
+        ).event_seq
+
+    def approval(fingerprint, decision, target="goal_spec", **payload):
+        return record(
+            "approval.recorded", target=target, target_id=spec_id, target_hash=fingerprint,
+            decision=decision, **payload,
+        )
+
+    v3 = record("spec.saved", spec_id=spec_id, version=3, content_hash=older)
+    rejected = approval(older, "rejected")
+    premature = approval(newer, "approved")  # A later save cannot retroactively prove this link.
+    v4 = record("spec.saved", spec_id=spec_id, version=4, content_hash=newer)
+    wrong_kind = approval(newer, "approved", target="design_spec")
+    hidden = approval(fake_key, "approved", actor=fake_key, reason=fake_key)
+    reviewed = approval(newer, "approved")
+
+    page = browser.new_page(accept_downloads=True)
+    writes = []
+    page.on("request", lambda request: writes.append(request.method)
+            if request.url.startswith(f"{url}/api/") and request.method != "GET" else None)
+    page.goto(f"{url}/?run={run_id}&lang=en")
+    page.get_by_role("button", name="Failure review").click()
+    replay = page.get_by_role("dialog", name="Failure review")
+    panel = replay.get_by_role("region", name="Spec version history")
+    panel.locator("summary").first.click()
+    expect = playwright.expect
+    older_card = panel.get_by_role("article", name="Goal specification · v3")
+    newer_card = panel.get_by_role("article", name="Goal specification · v4")
+    expect(older_card).to_contain_text(older)
+    expect(older_card).to_contain_text(f"Approval rejected · #{rejected}")
+    expect(newer_card).to_contain_text(f"Approval granted · #{reviewed}")
+    expect(newer_card).not_to_contain_text(f"#{premature}")
+    expect(panel.get_by_role("article", name=re.compile(r"No matching save$"))).to_have_count(3)
+    expect(panel).not_to_contain_text(fake_key)
+
+    def download(format_name):
+        with page.expect_download() as pending:
+            replay.get_by_role("button", name=f"Download {format_name}").click()
+        return pending.value.path().read_text(encoding="utf-8")
+
+    full_md = download("Markdown")
+    full_json = download("JSON")
+    assert fake_key not in full_md and fake_key not in full_json
+    versions = json.loads(full_json)["spec_versions"]
+    assert {item["event_seq"] for item in versions["unlinked_approvals"]} == {
+        premature, wrong_kind, hidden,
+    }
+    later = next(item for item in versions["versions"] if item["event_seq"] == v4)
+    assert [decision["event_seq"] for decision in later["approvals"]] == [reviewed]
+    assert f"#{v4} Goal specification · v4" in full_md
+    assert f"#{reviewed} Approval granted" in full_md
+
+    older_card.get_by_role("button", name=f"Open save event · #{v3}").click()
+    expect(replay.get_by_role("slider")).to_have_value(str(v3))
+    expect(replay).to_contain_text(f"Overview through event #{reviewed}")
+    expect(panel).to_contain_text(f"Versions through event #{v3}")
+    expect(older_card).to_contain_text("No matching approval decision")
+    expect(newer_card).to_have_count(0)
+    history = json.loads(download("JSON"))["spec_versions"]
+    assert history["unlinked_approvals"] == []
+    assert history["versions"][-1]["event_seq"] == v3
+    assert history["versions"][-1]["approvals"] == []
+    assert newer not in download("Markdown")
+
+    replay.get_by_role("slider").press("Home")
+    expect(panel).to_contain_text("No spec versions or related decisions at this point.")
+    assert not writes
+
+
 def test_execution_timeline_counts_only_matched_overlapping_intervals(workbench, browser):
     store, run_id, url = workbench
     anchor = datetime(2026, 1, 1, tzinfo=UTC)

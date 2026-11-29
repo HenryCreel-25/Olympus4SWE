@@ -30,6 +30,7 @@ from olympus.core.contracts import (
     RunStatus,
     TaskNode,
     TaskPlan,
+    TaskStatus,
 )
 from olympus.core.store import RunStore
 from olympus.providers.base import LLMResponse, MockLLMProvider
@@ -680,6 +681,7 @@ def test_clarify_panel_hides_after_spec_approval_even_with_unanswered_non_blocki
     run_id = store.create_run(
         run_id="run-post-spec-nonblocking",
         title="BlackNote Post-Approval Delivery",
+        workflow_name="full_sdlc_tdd",
     )
     spec = GoalSpec(
         spec_id="spec-blacknote-v2",
@@ -750,6 +752,39 @@ def test_clarify_panel_hides_after_spec_approval_even_with_unanswered_non_blocki
             decision=ApprovalDecision.APPROVED,
         )
     )
+    plan = TaskPlan(
+        spec_id=spec.spec_id,
+        spec_hash=spec.content_hash,
+        tasks=[
+            TaskNode(
+                task_id="T1",
+                title="Implement BlackNote",
+                objective="Deliver the web app",
+                requirement_refs=["R1"],
+                write_scope=["src/app.py"],
+                status=TaskStatus.ACCEPTED,
+                acceptance_checks=[
+                    AcceptanceCheck(
+                        id="T1-REV",
+                        kind=CheckKind.INDEPENDENT_REVIEW,
+                        description="Verify implementation",
+                        passed=True,
+                    )
+                ],
+            )
+        ],
+    )
+    store.save_plan(run_id, plan)
+    store.record_approval(
+        ApprovalRecord(
+            run_id=run_id,
+            target=ApprovalTarget.TASK_PLAN,
+            target_id=plan.plan_id,
+            target_hash=plan.content_hash,
+            approver="human",
+            decision=ApprovalDecision.APPROVED,
+        )
+    )
     store.append_event(
         run_id=run_id,
         stage="execute",
@@ -770,8 +805,8 @@ def test_clarify_panel_hides_after_spec_approval_even_with_unanswered_non_blocki
         payload={"pause_kind": "blocked", "reason": "Delivery check failed"},
     )
 
-    page.goto(f"{url}/?run={run_id}#topology")
-    expect(page.locator("#hitl-banner")).to_be_visible()
+    page.reload()
+    expect(page.locator('#hitl-banner[data-kind="review_delivery"]')).to_be_visible()
     expect(page.locator("#clarify-panel")).to_be_hidden()
 
     page.goto(f"{url}/")

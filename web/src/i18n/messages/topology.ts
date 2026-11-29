@@ -1,5 +1,17 @@
 /** Copy for the topology surface. Chinese keys map to EN; English keys map to ZH. */
 export const EN: Record<string, string> = {
+  "规格版本追溯": "Spec version history",
+  "版本记录截至事件 #{n}": "Versions through event #{n}",
+  "此时尚无规格版本或相关审批记录。": "No spec versions or related decisions at this point.",
+  "需求规格": "Goal specification",
+  "设计规格": "Design specification",
+  "保存记录未匹配": "No matching save",
+  "版本号未记录": "Version unrecorded",
+  "内容指纹未记录": "Fingerprint unrecorded",
+  "查看保存事件": "Open save event",
+  "尚无匹配的审批决定": "No matching approval decision",
+  "更早的审批决定（{n}）": "Earlier decisions ({n})",
+  "版本记录分页": "Spec version pages",
   "故障复盘": "Failure review",
   "导出复盘": "Export review",
   "下载 Markdown": "Download Markdown",

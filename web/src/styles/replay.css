@@ -52,3 +52,22 @@
 .replay-tasks li { border-block-start: 1px solid var(--rule); padding-block: var(--space-2); }
 .replay-tasks li > div { flex: 1; }
 .replay-tasks small { display: block; }
+.version-history summary { cursor: pointer; }
+.version-history .card-note { margin-block: var(--space-2); }
+.version-card {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  margin-block: var(--space-2);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  overflow-wrap: anywhere;
+}
+.version-fingerprint, .version-context {
+  font-family: var(--face-mono);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+.version-context { display: flex; gap: var(--space-2); flex-wrap: wrap; }
+.version-source { margin-block: var(--space-1); }
