@@ -95,6 +95,140 @@ def browser():
             launched.close()
 
 
+def test_event_browser_finds_historical_events_and_opens_task_and_replay(workbench, browser):
+    store, run_id, url = workbench
+    horizon = store.list_events(run_id)[-1].event_seq
+    page = browser.new_page()
+    expect = playwright.expect
+    writes = []
+    page.on("request", lambda request: writes.append(request.method)
+            if request.url.startswith(f"{url}/api/") and request.method != "GET" else None)
+    page.goto(f"{url}/?run={run_id}&lang=en#matrix")
+    page.get_by_role("link", name="Event browser").click()
+    panel = page.get_by_role("region", name="Run events")
+    rows = panel.locator(".event-browser-list > li")
+    expect(panel).to_contain_text(f"Loaded through event #{horizon}")
+    expect(panel.get_by_role("button", name="Key events")).to_have_attribute("aria-pressed", "true")
+    expect(rows.first).not_to_contain_text("Model call settled")
+
+    panel.get_by_role("button", name="All events").click()
+    expect(rows).to_have_count(12)
+    expect(rows.first).to_contain_text(f"#{horizon}")
+    panel.get_by_role("button", name="Older records").click()
+    expect(rows.first).to_contain_text(f"#{horizon - 12}")
+    panel.get_by_role("combobox", name="Filter by event type").select_option("budget.settled")
+    expect(rows.first).to_contain_text("Model call settled")
+    panel.get_by_role("combobox", name="Filter by event type").select_option("")
+
+    search = panel.get_by_role("searchbox", name="Search run events")
+    search.fill("#9")
+    expect(rows).to_have_count(1)
+    expect(rows.first).to_contain_text("Task execution blocked")
+    panel.get_by_role("combobox", name="Filter by task").select_option("T03-R1")
+    panel.get_by_role("combobox", name="Filter by agent").select_option("Hephaestus-1")
+    panel.get_by_role("combobox", name="Filter by stage").select_option("align")
+    expect(rows).to_have_count(0)
+    panel.get_by_role("combobox", name="Filter by stage").select_option("orchestrate")
+    search.fill("同一候补者")
+    expect(rows).to_have_count(1)
+    expect(rows.first).to_contain_text("#9")
+    rows.first.locator("summary").press("Enter")
+    expect(rows.first.locator("pre")).to_contain_text('"attempt": 2')
+    rows.first.get_by_role("button", name="Open task").click()
+    expect(page.locator("#dock-title")).to_contain_text("T03-R1")
+    rows.first.get_by_role("button", name="View in replay").click()
+    dialog = page.get_by_role("dialog", name="Failure review")
+    expect(dialog).to_contain_text(f"Overview through event #{horizon}")
+    expect(dialog.get_by_role("slider")).to_have_value("9")
+    heading = dialog.get_by_role("region", name="Selected event").get_by_role("heading")
+    expect(heading).to_be_focused()
+    dialog.get_by_role("button", name="Back to live").click()
+    expect(search).to_have_value("同一候补者")
+    assert not writes
+
+
+def test_event_browser_retries_an_incomplete_prefix_and_sanitizes_live_evidence(workbench, browser):
+    store, run_id, url = workbench
+    horizon = store.list_events(run_id)[-1].event_seq
+    path = f"{url}/api/runs/{run_id}/events"
+    page = browser.new_page(permissions=["clipboard-read", "clipboard-write"])
+    expect = playwright.expect
+    reads = []
+    page.on("request", lambda request: reads.append(request.url)
+            if request.url.startswith(path) else None)
+
+    def omit_first_event(route):
+        response = route.fetch()
+        payload = response.json()
+        payload["events"] = payload["events"][1:]
+        route.fulfill(response=response, json=payload)
+
+    page.route(f"{path}?after_seq=0", omit_first_event, times=1)
+    page.goto(f"{url}/?run={run_id}&lang=en#events")
+    panel = page.get_by_role("region", name="Run events")
+    expect(panel.get_by_role("alert")).to_contain_text("Could not load the complete event history")
+    expect(panel).to_contain_text("Showing the latest 80 events from the snapshot for now")
+    search = panel.get_by_role("searchbox")
+    search.fill("9")
+    expect(panel).to_contain_text("No matching events in the loaded history")
+    panel.get_by_role("button", name="Retry", exact=True).click()
+    expect(panel).to_contain_text("Task execution blocked")
+    expect(panel).to_contain_text(f"Loaded through event #{horizon}")
+
+    fake_key = "sk-fixture-event-browser-private"
+    raw = "PRIVATE_REQUEST_COMMAND_DIFF"
+    seq = store.append_event(
+        run_id=run_id, stage=fake_key, actor=f"worker:{fake_key}", event_type="agent.swimlane",
+        payload={"task_id": fake_key, "status": "blocked", "attempts": 2,
+                 "summary": f"API key {fake_key}", "env": {"KEY": fake_key}, "request": raw},
+    ).event_seq
+    expect(panel).to_contain_text(f"Loaded through event #{seq}")
+    assert f"{path}?after_seq={horizon}" in reads
+    search.fill(str(seq))
+    row = panel.locator(".event-browser-list > li")
+    expect(row).to_have_count(1)
+    row.locator("summary").click()
+    row.get_by_role("button", name="Copy event evidence").click()
+    expect(page.get_by_text("Event evidence copied", exact=True)).to_be_visible()
+    copied = page.evaluate("navigator.clipboard.readText()")
+    expect(panel).not_to_contain_text(fake_key)
+    expect(panel).not_to_contain_text(raw)
+    assert fake_key not in copied and raw not in copied
+    assert json.loads(copied)["event_seq"] == seq
+    row.get_by_role("button", name="View in replay").click()
+    dialog = page.get_by_role("dialog", name="Failure review")
+    expect(dialog.get_by_role("slider")).to_have_value(str(seq))
+    expect(dialog).not_to_contain_text(fake_key)
+
+
+def test_event_browser_discards_a_pending_read_when_switching_runs(workbench, browser):
+    store, run_id, url = workbench
+    other = store.create_run(title="Other event history")
+    page = browser.new_page()
+    held = []
+
+    def hold(route):
+        held.append((route, route.fetch()))
+
+    path = f"{url}/api/runs/{run_id}/events?after_seq=0"
+    page.route(path, hold, times=1)
+    with page.expect_request(path):
+        page.goto(f"{url}/?run={run_id}&lang=en#events")
+    panel = page.get_by_role("region", name="Run events")
+    panel.get_by_role("searchbox").fill("#9")
+    page.get_by_role("button", name="Back to Oracle Board").click()
+    page.locator(f".oracle-card[data-run-id='{other}'] .oracle-card-trigger").click()
+    page.get_by_role("link", name="Event browser").click()
+    expect = playwright.expect
+    expect(panel).to_contain_text("Loaded through event #1")
+    assert held
+    route, response = held.pop()
+    route.fulfill(response=response)
+    expect(panel.get_by_role("searchbox")).to_have_value("")
+    expect(panel.locator(".event-browser-list > li")).to_have_count(1)
+    expect(panel).to_contain_text("Run created")
+
+
 def test_waterfall_model_usage_reconciles_live_budget_with_settlement_evidence(workbench, browser):
     store, run_id, url = workbench
     events = store.list_events(run_id)

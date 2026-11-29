@@ -5,6 +5,10 @@ export function publicId(id: unknown): id is string {
   return typeof id === "string" && /^[\p{L}\p{N}_.-]{1,96}$/u.test(id) && !privateLabel.test(id);
 }
 
+export function publicActor(value: unknown): string | undefined {
+  if (typeof value === "string" && value.length <= 128 && value.split(":").every(publicId)) return value;
+}
+
 /** Keep short swimlane summaries that read as plain text. */
 export function publicEvidenceSummary(value: unknown): string | undefined {
   if (typeof value !== "string" || privateLabel.test(value) || /www\.|[a-z\d_-]{24,}/i.test(value)) return;

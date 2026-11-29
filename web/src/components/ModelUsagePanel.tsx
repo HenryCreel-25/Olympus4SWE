@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useState, type CSSProperties } from "react";
 
-import { fetchRunEvents } from "../api/client";
 import type { RunEvent, RunProjection } from "../api/types";
+import { useRunEventHistory } from "../api/useRunEventHistory";
 import { useI18n } from "../i18n";
-import { publicId } from "../lib/evidenceId";
+import { publicActor } from "../lib/evidenceId";
 import { DataTable, StatCells } from "./ui";
 import "../styles/model-usage.css";
 
@@ -17,16 +17,15 @@ const tokenFields = [
 const PAGE_SIZE = 8;
 
 function settlement(event: RunEvent) {
+  if (event.event_type !== "budget.settled") return;
   const payload = event.payload ?? {};
-  const actor = event.actor.split(":").every(publicId) ? event.actor : "";
+  const actor = publicActor(event.actor) ?? "";
   const amounts = tokenFields.map(([key]) => {
     const value = payload[key];
     return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
   });
   return { seq: event.event_seq, actor, amounts, unknown: payload.unknown === true };
 }
-
-type UsageHistory = { through: number; rows: ReturnType<typeof settlement>[] };
 
 export function ModelUsagePanel({ projection }: { projection: RunProjection }) {
   const { locale, t } = useI18n();
@@ -74,35 +73,9 @@ function SettlementEvidence({ runId, latestSeq, callsUsed, expanded }: {
   runId: string; latestSeq: number; callsUsed: number; expanded: boolean;
 }) {
   const { locale, t } = useI18n();
-  const [history, setHistory] = useState<UsageHistory | null>(null);
-  const [failedAt, setFailedAt] = useState<number | null>(null);
+  const { history, failed, loading, retry } = useRunEventHistory(runId, latestSeq, expanded, settlement);
   const [actor, setActor] = useState<string>();
   const [page, setPage] = useState(0);
-  const pending = useRef<AbortController | null>(null);
-  useEffect(() => () => {
-    pending.current?.abort();
-    pending.current = null;
-  }, [expanded, runId]);
-  useEffect(() => {
-    if (!expanded || pending.current || failedAt === latestSeq || (history && history.through >= latestSeq)) return;
-    const controller = new AbortController();
-    const after = history?.through ?? 0;
-    // Let the current read finish if a newer snapshot arrives. Continue from its verified cursor.
-    pending.current = controller;
-    fetchRunEvents(runId, controller.signal, after).then(events => {
-      if (controller.signal.aborted) return;
-      const prefix = events.filter(event => event.event_seq <= latestSeq);
-      if (prefix.length !== latestSeq - after || prefix.some((event, offset) =>
-        event.run_id !== runId || event.event_seq !== after + offset + 1)) throw new Error("Incomplete event history");
-      const added = prefix.filter(event => event.event_type === "budget.settled").map(settlement);
-      pending.current = null;
-      setHistory({ through: latestSeq, rows: [...added.reverse(), ...(history?.rows ?? [])] });
-    }).catch(() => {
-      if (controller.signal.aborted) return;
-      pending.current = null;
-      setFailedAt(latestSeq);
-    });
-  }, [expanded, failedAt, history, latestSeq, runId]);
 
   if (!expanded) return null;
   const number = new Intl.NumberFormat(locale);
@@ -113,9 +86,10 @@ function SettlementEvidence({ runId, latestSeq, callsUsed, expanded }: {
   const current = Math.min(page, last);
 
   return <div className="model-settlements">
-    {failedAt === latestSeq ? <p role="alert">{t("未能读取调用记录。")}{" "}
-      <button type="button" className="btn" onClick={() => setFailedAt(null)}>{t("重试")}</button>
-    </p> : (history?.through ?? -1) < latestSeq && <p role="status">{t("正在读取调用记录…")}</p>}
+    {failed && <p role="alert">{t("未能读取调用记录。")}{" "}
+      <button type="button" className="btn" onClick={retry}>{t("重试")}</button>
+    </p>}
+    {loading && <p role="status">{t("正在读取调用记录…")}</p>}
     {history && <p className="card-note">{t("已读取至事件 {n}，核对 {count} / {used} 条结算", {
       n: history.through, count: rows.length, used: callsUsed,
     })}</p>}

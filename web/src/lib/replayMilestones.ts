@@ -11,7 +11,7 @@ const approvalLabels = new Map([
   ["task_plan", "任务计划已批准"], ["final_acceptance", "最终验收已批准"],
 ]);
 
-function classify(event: RunEvent): [MilestoneCategory, string] | undefined {
+export function classifyMilestone(event: RunEvent): [MilestoneCategory, string] | undefined {
   const p = event.payload ?? {};
   const failure = taskFailureLabel(event);
   if (failure) return ["故障", failure];
@@ -62,7 +62,7 @@ export function indexMilestones(events: RunEvent[]) {
   const stops: Milestone[] = [];
   const groups = new Map(milestoneCategories.map(category => [category, [] as Milestone[]]));
   for (const event of events) {
-    const classified = classify(event);
+    const classified = classifyMilestone(event);
     if (!classified) continue;
     const [category, label] = classified;
     const p = event.payload ?? {};

@@ -12,7 +12,7 @@ import type {
 import { localized } from "../i18n/localized";
 import { tr } from "../i18n/translate";
 
-export const VIEWS = ["topology", "design", "matrix", "waterfall"] as const;
+export const VIEWS = ["topology", "design", "matrix", "waterfall", "events"] as const;
 export type View = (typeof VIEWS)[number];
 
 export const TABS = ["overview", "artifacts", "events"] as const;

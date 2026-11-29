@@ -4,13 +4,13 @@ import { localized, useT } from "../i18n";
 import type { Workbench, WorkbenchState } from "../state/workbench";
 import { statusMeta, VIEWS, type View } from "../lib/labels";
 import { StatCells } from "./ui";
-import { TaskReplay } from "./TaskReplay";
 
 const VIEW_LABELS: Record<View, string> = localized({
   topology: "工作流",
   design: "架构规格",
   matrix: "追踪矩阵",
   waterfall: "执行瀑布",
+  events: "事件浏览",
 });
 
 const STAGE_GLYPHS: Record<string, string> = { done: "✓", active: "▶", blocked: "✕", skipped: "—" };
@@ -28,7 +28,9 @@ const STAGE_LABEL_SOURCES: Record<string, string> = {
   verify: "验收",
 };
 
-export function StageHeader({ workbench, state }: { workbench: Workbench; state: WorkbenchState }) {
+export function StageHeader({ workbench, state, onReplay }: {
+  workbench: Workbench; state: WorkbenchState; onReplay: () => void;
+}) {
   const t = useT();
   const projection = state.projection;
   const runMeta = projection ? statusMeta(projection.status) : null;
@@ -72,8 +74,7 @@ export function StageHeader({ workbench, state }: { workbench: Workbench; state:
         </nav>
         <div className="stage-actions">
           {projection && projection.run_id === state.runId && (
-            <TaskReplay key={projection.run_id} runId={projection.run_id}
-              latestSeq={projection.latest_event_seq} workbench={workbench} />
+            <button className="btn" type="button" onClick={onReplay}>{t("故障复盘")}</button>
           )}
           <button
             type="button"

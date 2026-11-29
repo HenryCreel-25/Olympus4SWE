@@ -1,8 +1,9 @@
-import { useLayoutEffect, useRef, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 
 import { useBoardStream } from "./api/useBoardStream";
 import { useRunStream } from "./api/useRunStream";
 import { HitlDialog, NewRunDialog, Toast } from "./components/Dialogs";
+import { EventBrowser } from "./components/EventBrowser";
 import { HitlBanner } from "./components/HitlBanner";
 import { InspectorDock } from "./components/InspectorDock";
 import { ClarifyPanel, IntentCard } from "./components/IntentClarify";
@@ -10,6 +11,7 @@ import { OracleBoard } from "./components/OracleBoard";
 import { PantheonDock } from "./components/PantheonDock";
 import { QuickRulingDrawer } from "./components/QuickRulingDrawer";
 import { StageHeader } from "./components/StageHeader";
+import { ReplayDialog } from "./components/TaskReplay";
 import { ThreadRail } from "./components/ThreadRail";
 import { TopologyView } from "./components/TopologyView";
 import { DesignView, MatrixView, WaterfallView } from "./components/Views";
@@ -64,6 +66,18 @@ export function App({ workbench }: { workbench: Workbench }) {
   const t = useT();
   const state = useWorkbench(workbench);
   const cockpit = useRef<HTMLDivElement>(null);
+  const [replay, setReplay] = useState<{ runId: string; horizon: number; seq?: number } | null>(null);
+  const projection = state.projection?.run_id === state.runId ? state.projection : null;
+
+  function openReplay(seq?: number) {
+    if (projection && (seq === undefined || (seq >= 1 && seq <= projection.latest_event_seq))) {
+      setReplay({ runId: projection.run_id, horizon: projection.latest_event_seq, seq });
+    }
+  }
+
+  useEffect(() => {
+    if (replay && (state.activeSurface !== "oracle" || state.runId !== replay.runId)) setReplay(null);
+  }, [replay, state.activeSurface, state.runId]);
 
   useBoardStream(
     {
@@ -107,7 +121,7 @@ export function App({ workbench }: { workbench: Workbench }) {
           />
         ) : (
           <main id="stage" className="scroller">
-            <StageHeader workbench={workbench} state={state} />
+            <StageHeader workbench={workbench} state={state} onReplay={() => openReplay()} />
             <div className="stage-inline">
               <HitlBanner workbench={workbench} state={state} />
               <IntentCard state={state} />
@@ -117,6 +131,9 @@ export function App({ workbench }: { workbench: Workbench }) {
             <DesignView state={state} />
             <MatrixView workbench={workbench} state={state} />
             <WaterfallView state={state} />
+            {state.view === "events" && projection && (
+              <EventBrowser key={projection.run_id} projection={projection} workbench={workbench} onReplay={openReplay} />
+            )}
             <footer className="stage-foot">
               <span id="foot-note">
                 {state.projection
@@ -132,6 +149,13 @@ export function App({ workbench }: { workbench: Workbench }) {
         <DockResizer cockpit={cockpit} />
         <InspectorDock workbench={workbench} state={state} />
       </div>
+      {replay && projection && state.activeSurface === "oracle" && replay.runId === projection.run_id && (
+        <ReplayDialog runId={replay.runId} horizon={replay.horizon} initialSeq={replay.seq}
+          liveSeq={projection.latest_event_seq} onExit={() => {
+            setReplay(null);
+            if (workbench.state.runId === replay.runId) workbench.loadRun(replay.runId);
+          }} />
+      )}
       <QuickRulingDrawer workbench={workbench} state={state} />
       <WorkspaceDialog workbench={workbench} state={state} />
       <NewRunDialog workbench={workbench} state={state} />

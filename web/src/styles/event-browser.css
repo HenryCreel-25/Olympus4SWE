@@ -1,0 +1,81 @@
+.event-browser-tools, .event-browser-list, .event-browser-detail {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.event-browser-search, .event-browser-scope, .event-browser-actions,
+.event-browser-pages, .event-browser-warning {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.event-browser-search input { flex: 1 1 16rem; }
+
+.event-browser-scope [aria-pressed="true"] {
+  background: var(--surface-sunk);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+.event-browser-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+  gap: var(--space-2);
+}
+
+.event-browser-filters label {
+  display: grid;
+  gap: var(--space-1);
+  min-inline-size: 0;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.event-browser-list { list-style: none; padding: 0; margin: 0; }
+
+.event-browser-list details {
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+}
+
+.event-browser-list summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  cursor: pointer;
+  list-style: none;
+}
+
+.event-browser-list summary::-webkit-details-marker { display: none; }
+.event-browser-list summary::after { content: "▸"; color: var(--text-secondary); }
+.event-browser-list details[open] > summary::after { content: "▾"; }
+.event-browser-main { display: grid; gap: var(--space-1); flex: 1; overflow-wrap: anywhere; }
+
+.event-browser-list time, .event-browser-main small, .event-browser-count {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.event-browser-detail {
+  padding: var(--space-3);
+  border-block-start: 1px solid var(--rule);
+}
+
+.event-browser-detail pre {
+  margin: 0;
+  padding: var(--space-3);
+  border-radius: var(--radius);
+  background: var(--surface-sunk);
+  font-family: var(--face-mono);
+  font-size: var(--text-xs);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 38rem) {
+  .event-browser-list summary { gap: var(--space-2); flex-wrap: wrap; }
+}
