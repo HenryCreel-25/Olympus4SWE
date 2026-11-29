@@ -128,7 +128,7 @@ export function App({ workbench }: { workbench: Workbench }) {
               <ClarifyPanel workbench={workbench} state={state} />
             </div>
             <TopologyView workbench={workbench} state={state} />
-            <DesignView state={state} />
+            <DesignView state={state} workbench={workbench} />
             <MatrixView workbench={workbench} state={state} />
             <WaterfallView state={state} workbench={workbench} onReplay={openReplay} />
             {state.view === "events" && projection && (

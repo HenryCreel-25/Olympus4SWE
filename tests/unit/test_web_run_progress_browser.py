@@ -1015,6 +1015,172 @@ def test_legacy_rereview_shows_candidate_when_the_approved_original_is_missing(w
     expect(review.locator("[data-review-baseline]")).to_have_count(0)
 
 
+def _save_architecture_graph_fixture(store):
+    run_id = store.create_run(
+        run_id="run-architecture-demo", title="图书预约与取书通知", workflow_name="full_sdlc_tdd",
+    )
+    spec = GoalSpec(goal="查阅馆藏，预约可借图书并接收取书通知。", requirements=[
+        RequirementItem(
+            id="R1", description="查询并预约馆藏", acceptance_criteria=["缺书时返回原因"],
+        ),
+        RequirementItem(
+            id="R2", description="发送取书通知", acceptance_criteria=["重复调用不会重复通知"],
+        ),
+    ])
+    store.save_spec(run_id, spec)
+    module_paths = {
+        "CATALOG": "library/catalog.py",
+        "RESERVATION": "library/reservations.py",
+        "NOTIFY": "library/notifications.py",
+    }
+    design = DesignSpec.model_validate({
+        "spec_id": spec.spec_id,
+        "spec_hash": spec.content_hash,
+        "architecture_summary": "馆藏提供可借查询，预约成功后发送取书通知。",
+        "modules": [
+            {
+                "id": module_id, "name": name, "responsibility": responsibility,
+                "requirement_refs": [requirement], "target_paths": [module_paths[module_id]],
+            }
+            for module_id, name, responsibility, requirement in (
+                ("CATALOG", "馆藏目录", "查询图书和可借数量", "R1"),
+                ("RESERVATION", "预约服务", "确认预约并保存预约记录", "R1"),
+                ("NOTIFY", "取书通知", "通知读者并防止重复发送", "R2"),
+            )
+        ],
+        "data_models": [
+            {"name": "BookStock", "owner_module_id": "CATALOG", "fields": ["book_id", "available"]},
+            {
+                "name": "Reservation", "owner_module_id": "RESERVATION",
+                "fields": ["reservation_id", "reader_id"],
+            },
+        ],
+        "interfaces": [
+            {
+                "id": "I-AVAIL", "provider_module_id": "CATALOG",
+                "consumer_module_ids": ["RESERVATION"],
+                "protocol": "python", "signature": "get_availability(book_id: str) -> BookStock",
+                "input_schema": [{"name": "book_id", "type_expr": "str"}],
+                "output_schema": [{"name": "available", "type_expr": "int"}],
+                "data_entity_refs": ["BookStock"], "error_cases": ["BOOK_NOT_FOUND"],
+            },
+            {
+                "id": "I-RESERVE", "provider_module_id": "RESERVATION",
+                "consumer_module_ids": ["NOTIFY"],
+                "protocol": "python", "signature": "get_reservation(id: str) -> Reservation",
+                "data_entity_refs": ["Reservation"],
+            },
+            {
+                "id": "I-PUBLIC", "provider_module_id": "CATALOG", "protocol": "http",
+                "signature": "GET /catalog",
+            },
+        ],
+    })
+    store.save_design(run_id, design)
+    plan = TaskPlan(
+        spec_id=spec.spec_id, spec_hash=spec.content_hash,
+        design_id=design.design_id, design_hash=design.content_hash,
+        tasks=[
+            TaskNode(
+                task_id=task_id, title=title, objective=title, depends_on=deps,
+                requirement_refs=[requirement], design_refs=refs, write_scope=[scope],
+                status=TaskStatus.ACCEPTED, acceptance_checks=[AcceptanceCheck(
+                    id=f"{task_id}-check", kind=CheckKind.INDEPENDENT_REVIEW,
+                    description=check, passed=True,
+                )],
+            )
+            for task_id, title, deps, requirement, refs, scope, check in (
+                ("T01", "实现馆藏查询", [], "R1", ["CATALOG"],
+                 module_paths["CATALOG"], "查询返回可借数量"),
+                ("T02", "接入可借查询", ["T01"], "R1", ["RESERVATION", "I-AVAIL"],
+                 module_paths["RESERVATION"], "查不到图书时返回 BOOK_NOT_FOUND"),
+                ("T03", "核对馆藏需求说明", [], "R1", [], "docs/catalog.md", "说明覆盖缺书场景"),
+                ("T04", "发送取书通知", ["T02"], "R2", ["NOTIFY", "I-RESERVE"],
+                 module_paths["NOTIFY"], "重复调用只发送一次"),
+            )
+        ],
+    )
+    store.save_plan(run_id, plan)
+    for target, artifact_id, fingerprint in (
+        (ApprovalTarget.GOAL_SPEC, spec.spec_id, spec.content_hash),
+        (ApprovalTarget.DESIGN_SPEC, design.design_id, design.content_hash),
+        (ApprovalTarget.TASK_PLAN, plan.plan_id, plan.content_hash),
+    ):
+        store.record_approval(ApprovalRecord(
+            run_id=run_id, target=target, target_id=artifact_id, target_hash=fingerprint,
+            approver="human", decision=ApprovalDecision.APPROVED,
+        ))
+    return run_id, design
+
+
+def test_architecture_graph_opens_bound_module_interface_and_task_evidence(workbench, browser):
+    store, _, url = workbench
+    run_id, design = _save_architecture_graph_fixture(store)
+    page = browser.new_page(viewport={"width": 1600, "height": 1000})
+    writes = []
+    page.on("request", lambda request: writes.append(request.method)
+            if request.url.startswith(f"{url}/api/") and request.method != "GET" else None)
+    page.goto(f"{url}/?run={run_id}&lang=en#design")
+    expect = playwright.expect
+    section = page.get_by_role("region", name="Modules and interfaces")
+    graph = section.get_by_role("group", name="Module and interface graph")
+    show_graph = section.get_by_role("button", name="Module dependency graph")
+    table = section.get_by_role("button", name="Architecture tables")
+    expect(table).to_have_attribute("aria-pressed", "true")
+    expect(section.get_by_role("table").first).to_be_visible()
+    expect(graph).to_have_count(0)
+    show_graph.click()
+    expect(graph).to_have_attribute("data-layout", "elk", timeout=20_000)
+    expect(section.get_by_role("table")).to_have_count(0)
+    catalog = graph.locator('[data-module-id="CATALOG"]')
+    catalog.press("Enter")
+    expect(catalog).to_have_attribute("aria-pressed", "true")
+    details = section.get_by_role("region", name="Architecture details")
+    expect(details).to_contain_text("查询图书和可借数量")
+    expect(details).to_contain_text("library/catalog.py")
+    expect(details).to_contain_text("R1")
+    expect(details).to_contain_text("BookStock")
+    expect(details.get_by_role("button", name="Open task T01")).to_be_visible()
+    expect(details.get_by_role("button", name="Open task T03")).to_have_count(0)
+
+    edge = graph.get_by_role("button", name="Interface I-AVAIL · CATALOG → RESERVATION")
+    edge.click()
+    expect(edge).to_have_attribute("aria-pressed", "true")
+    arrow = graph.locator('[data-edge-source="CATALOG"][data-edge-target="RESERVATION"] path')
+    expect(arrow).to_have_attribute("marker-end", re.compile(r"^url\(#ag-arrow-"))
+    for value in (
+        "get_availability(book_id: str) -> BookStock", "available: int", "BOOK_NOT_FOUND",
+    ):
+        expect(details).to_contain_text(value)
+    expect(details.get_by_role("button", name="Open task T01")).to_have_count(0)
+    task = details.get_by_role("button", name="Open task T02")
+    expect(task).to_be_visible()
+
+    picker = details.get_by_label("Find a module or interface")
+    picker.select_option("interface:I-PUBLIC")
+    expect(details).to_contain_text("GET /catalog")
+    expect(details).to_contain_text("No internal callers recorded")
+    expect(details).to_contain_text("No explicit task links for this selection.")
+    table.click()
+    expect(section.get_by_role("table").first).to_be_visible()
+    show_graph.click()
+    edge.click()
+    task.click()
+    expect(page.locator("#dock-title")).to_have_text("T02 · 接入可借查询")
+    expect(page.locator("#dock")).to_contain_text("查不到图书时返回 BOOK_NOT_FOUND")
+
+    # Keep the design ID, but change its content fingerprint to invalidate the old plan links.
+    revised = design.model_copy(update={"version": 2, "architecture_summary": "更新预约策略。"})
+    store.save_design(run_id, revised)
+    page.goto(f"{url}/?run={run_id}&lang=en#design")
+    expect(page.locator("#design-badge")).to_have_text("DesignSpec v2")
+    show_graph.click()
+    picker.select_option("module:CATALOG")
+    expect(details).to_contain_text("No task plan is bound to this design version.")
+    expect(details.get_by_role("button", name=re.compile(r"^Open task "))).to_have_count(0)
+    assert not writes
+
+
 def test_design_approval_shows_tradeoffs_and_reopens_review_after_conflict(workbench, browser):
     store, _, url = workbench
     run_id = store.create_run(title="架构审阅", provider_config={"provider": "mock"})

@@ -1,21 +1,10 @@
 import type { DesignSpec, GoalSpec, RunProjection } from "../api/types";
 import { useT } from "../i18n";
 import { localized } from "../i18n/localized";
+import { formatSchemaFields } from "../lib/designStructure";
 import { unresolvedAmbiguities } from "../lib/labels";
+import { DesignArchitecture } from "./DesignArchitecture";
 import { Badge, Card, DataTable, KeyValues, Mono, Notice, Row } from "./ui";
-
-type SchemaField = NonNullable<NonNullable<DesignSpec["interfaces"]>[number]["input_schema"]>[number];
-
-function formatSchemaFields(fields: SchemaField[] | undefined): string {
-  return (fields || [])
-    .map(
-      (field) =>
-        `${field.name}: ${field.type_expr}${field.required === false ? "?" : ""}${
-          field.constraints ? ` (${field.constraints})` : ""
-        }`,
-    )
-    .join(", ");
-}
 
 export function DesignTradeoff({ choice, cost }: { choice: string; cost: string }) {
   const t = useT();
@@ -243,7 +232,9 @@ const IMPACTS: Record<string, string> = localized({
   rollback: "回滚",
 });
 
-export function DesignSpecCard({ design, projection }: { design: DesignSpec; projection: RunProjection }) {
+export function DesignSpecCard({ design, projection, active, onTask }: {
+  design: DesignSpec; projection: RunProjection; active: boolean; onTask: (id: string) => void;
+}) {
   const t = useT();
   const invariants = design.shared_invariants || [];
   const tradeoffs = design.design_tradeoffs || [];
@@ -319,7 +310,8 @@ export function DesignSpecCard({ design, projection }: { design: DesignSpec; pro
           </p>
         </Card>
       )}
-      <DesignStructure design={design} />
+      <DesignArchitecture key={projection.run_id + ":" + design.content_hash} design={design}
+        projection={projection} active={active} table={<DesignStructure design={design} />} onTask={onTask} />
       <Card title={t("风险与取舍")}>
         <ul className="spec-list">
           {tradeoffs.length || risks.length ? (

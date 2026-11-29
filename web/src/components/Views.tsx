@@ -8,7 +8,7 @@ import { DesignSpecCard, GoalSpecCard } from "./spec";
 import { ModelUsagePanel } from "./ModelUsagePanel";
 import { Badge, Notice } from "./ui";
 
-export function DesignView({ state }: { state: WorkbenchState }) {
+export function DesignView({ state, workbench }: { state: WorkbenchState; workbench: Workbench }) {
   const t = useT();
   const projection = state.projection;
   const spec = projection?.spec;
@@ -34,7 +34,14 @@ export function DesignView({ state }: { state: WorkbenchState }) {
         ) : (
           <>
             {spec ? <GoalSpecCard spec={spec} projection={projection} /> : null}
-            {design ? <DesignSpecCard design={design} projection={projection} /> : null}
+            {design ? <DesignSpecCard design={design} projection={projection}
+              active={state.view === "design" && state.runId === projection.run_id}
+              onTask={id => {
+                if (workbench.state.runId !== projection.run_id) return;
+                workbench.setTab("overview");
+                workbench.selectTask(id);
+                document.getElementById("dock-title")?.focus();
+              }} /> : null}
           </>
         )}
       </div>

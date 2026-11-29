@@ -56,6 +56,16 @@ export interface DagGraphProps {
   ariaLabel?: string;
 }
 
+export type ArchitectureSelection = { kind: "module" | "interface"; id: string };
+
+export interface ArchitectureGraphProps {
+  runId: string;
+  nodes: { id: string; name: string }[];
+  edges: { id: string; source: string; target: string; contract: string }[];
+  selection?: ArchitectureSelection;
+  onSelect: (selection: ArchitectureSelection) => void;
+}
+
 export interface GraphIslandHandle<P> {
   update(props: P): void;
   fitView(): void;

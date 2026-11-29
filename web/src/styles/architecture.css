@@ -1,0 +1,77 @@
+.design-architecture { container-type: inline-size; min-inline-size: 0; }
+.architecture-switch, .architecture-links {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  margin-block: var(--space-3);
+}
+.architecture-switch [aria-pressed="true"],
+.ag-design-link[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+.architecture-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(18rem, 1fr);
+  gap: var(--space-3);
+  align-items: start;
+}
+.architecture-canvas .card-note { margin-block: 0 var(--space-2); }
+.architecture-details {
+  display: grid;
+  gap: var(--space-2);
+  min-inline-size: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  overflow-wrap: anywhere;
+}
+.architecture-details h4, .architecture-details h5 { margin: 0; }
+.architecture-details h4 { font-size: var(--text-base); }
+.architecture-details h5 { font-size: var(--text-sm); }
+.architecture-picker { display: grid; gap: var(--space-1); font-size: var(--text-xs); }
+.architecture-tasks { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
+.architecture-tasks li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding-block-start: var(--space-2);
+  border-block-start: 1px solid var(--rule);
+}
+.architecture-tasks small { flex-basis: 100%; color: var(--text-secondary); font-size: var(--text-xs); }
+.architecture-tasks .btn { max-inline-size: 100%; white-space: normal; text-align: start; }
+
+.ag-design-node, .ag-design-module { inline-size: 100%; block-size: 100%; }
+.ag-design-module { align-content: center; text-align: start; background: var(--surface-raised); }
+.ag-design-module[aria-pressed="true"] { outline: 2px solid var(--accent); }
+.ag-design-module-name {
+  font-size: var(--text-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ag-design-edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 14;
+  pointer-events: stroke;
+  cursor: pointer;
+}
+[data-graph="architecture"] .react-flow__edgelabel-renderer { z-index: 2; }
+.ag-design-link {
+  position: absolute;
+  max-inline-size: 9rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: auto;
+  translate: -50% -50%;
+  background: var(--surface-paper);
+  font-family: var(--face-mono);
+  font-size: var(--text-xs);
+}
+@container (max-width: 47rem) {
+  .architecture-grid { grid-template-columns: minmax(0, 1fr); }
+}

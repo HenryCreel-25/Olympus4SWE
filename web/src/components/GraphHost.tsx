@@ -1,8 +1,8 @@
-import { Component, lazy, Suspense, useMemo, useState, type ErrorInfo, type ReactNode } from "react";
+import { Component, lazy, Suspense, useMemo, useState, type ComponentType, type ErrorInfo, type ReactNode } from "react";
 
 import { Notice } from "./ui";
 import { tr, useT } from "../i18n";
-import type { DagGraphProps } from "../graph/types";
+import type { ArchitectureGraphProps, DagGraphProps } from "../graph/types";
 
 type GraphModule = typeof import("../graph/ariadne-graph");
 
@@ -244,24 +244,25 @@ export class GraphErrorBoundary extends Component<BoundaryProps, BoundaryState> 
   }
 }
 
-export function DagGraphHost(props: DagGraphProps) {
-  const t = useT();
+function LazyGraphHost<P extends { runId: string }>({ props, kind, name, pick }: {
+  props: P; kind: string; name: string; pick: (module: GraphModule) => ComponentType<P>;
+}) {
   // Freeze the choice per mount: if `cachedGraphModule` fills in after the lazy chunk resolves, a
   // later re-render would swap <LazyDag> for <Loaded>, remounting the graph and dropping focus and
   // the panned/zoomed viewport on the first interaction.
-  const [Loaded] = useState(() => cachedGraphModule?.DagGraphView ?? null);
+  const [Loaded] = useState(() => cachedGraphModule ? pick(cachedGraphModule) : null);
   const [retryToken, setRetryToken] = useState(0);
-  const LazyDag = useMemo(
+  const LazyGraph = useMemo(
     () =>
       Loaded
         ? null
-        : lazy(() => loadGraphModule().then((module) => ({ default: module.DagGraphView }))),
-    [Loaded, props.runId, retryToken],
+        : lazy(() => loadGraphModule().then((module) => ({ default: pick(module) }))),
+    [Loaded, pick, props.runId, retryToken],
   );
   return (
-    <div className="graph-host" id="dag-graph" data-graph-host="dag">
+    <div className="graph-host" id={kind + "-graph"} data-graph-host={kind}>
       <GraphErrorBoundary
-        name={t("任务依赖图")}
+        name={name}
         resetKey={`${props.runId}:${retryToken}`}
         onRetry={() => {
           if (!cachedGraphModule) graphModulePromise = null;
@@ -270,12 +271,25 @@ export function DagGraphHost(props: DagGraphProps) {
       >
         {Loaded ? (
           <Loaded {...props} />
-        ) : LazyDag ? (
+        ) : LazyGraph ? (
           <Suspense fallback={null}>
-            <LazyDag {...props} />
+            <LazyGraph {...props} />
           </Suspense>
         ) : null}
       </GraphErrorBoundary>
     </div>
   );
+}
+
+const pickDag = (module: GraphModule) => module.DagGraphView;
+const pickArchitecture = (module: GraphModule) => module.ArchitectureGraphView;
+
+export function DagGraphHost(props: DagGraphProps) {
+  const t = useT();
+  return <LazyGraphHost props={props} kind="dag" name={t("任务依赖图")} pick={pickDag} />;
+}
+
+export function ArchitectureGraphHost(props: ArchitectureGraphProps) {
+  const t = useT();
+  return <LazyGraphHost props={props} kind="architecture" name={t("模块依赖图")} pick={pickArchitecture} />;
 }
