@@ -12,10 +12,13 @@
   outline-offset: 2px;
 }
 
-table.matrix-table {
+table:is(.matrix-table, .model-settlement-table) {
   inline-size: 100%;
   border-collapse: collapse;
   font-size: var(--text-sm);
+}
+
+table.matrix-table {
   --label-2: "来源与需求描述";
   --label-3: "设计模块";
   --label-4: "承接任务";
@@ -34,15 +37,15 @@ table.matrix-table caption {
   border: 0;
 }
 
-table.matrix-table thead {
+table:is(.matrix-table, .model-settlement-table) thead {
   position: sticky;
   inset-block-start: 0;
   z-index: 1;
   background: var(--surface-sunk);
 }
 
-table.matrix-table th,
-table.matrix-table td {
+table:is(.matrix-table, .model-settlement-table) th,
+table:is(.matrix-table, .model-settlement-table) td {
   padding: var(--space-2) var(--space-3);
   text-align: start;
   vertical-align: top;
@@ -50,7 +53,7 @@ table.matrix-table td {
   line-height: 1.5;
 }
 
-table.matrix-table thead th {
+table:is(.matrix-table, .model-settlement-table) thead th {
   font-size: var(--text-xs);
   font-weight: var(--font-weight-medium);
   letter-spacing: var(--tracking-label);
@@ -59,7 +62,7 @@ table.matrix-table thead th {
   white-space: nowrap;
 }
 
-table.matrix-table tbody th {
+table:is(.matrix-table, .model-settlement-table) tbody th {
   position: sticky;
   inset-inline-start: 0;
   background: var(--surface-paper);
@@ -69,7 +72,7 @@ table.matrix-table tbody th {
   white-space: nowrap;
 }
 
-table.matrix-table tbody tr:hover {
+table:is(.matrix-table, .model-settlement-table) tbody tr:hover {
   background: var(--surface-raised);
 }
 

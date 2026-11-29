@@ -1,0 +1,50 @@
+.model-usage { margin-block: var(--space-4); }
+.model-usage-stats, .model-token-legend {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 133px), 1fr));
+  gap: var(--space-3);
+}
+.model-usage-stats > div {
+  border-inline-start: 1px solid var(--rule);
+  padding-inline-start: var(--space-3);
+}
+.model-token-track {
+  display: flex;
+  block-size: var(--space-3);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--surface-sunk);
+}
+.model-usage-distribution { margin-block: var(--space-4); }
+.model-token-track span { inline-size: var(--token-width); }
+.model-token-legend { margin-block: var(--space-2) 0; }
+.model-token-legend dt {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+.model-token-legend dt span { inline-size: var(--space-2); block-size: var(--space-2); }
+.model-token-legend dd {
+  margin: var(--space-1) 0 0;
+  font-family: var(--face-mono);
+}
+.model-usage [data-token="input_tokens"] { background: var(--accent); }
+.model-usage [data-token="output_tokens"] { background: var(--live); }
+.model-usage [data-token="cache_read_tokens"] { background: var(--ok); }
+.model-usage [data-token="cache_write_tokens"] { background: var(--text-muted); }
+.model-usage-evidence {
+  border-block-start: 1px solid var(--rule);
+  padding-block-start: var(--space-3);
+}
+.model-usage-evidence summary { cursor: pointer; }
+.model-settlements p, .model-actor-filter { margin-block: var(--space-3); }
+.model-actor-filter { display: block; }
+.model-usage-pages {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-block-start: var(--space-2);
+  font-size: var(--text-sm);
+}

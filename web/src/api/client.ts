@@ -177,8 +177,8 @@ export async function fetchSnapshot(runId: string): Promise<RunProjection> {
   return data.projection;
 }
 
-export async function fetchRunEvents(runId: string, signal: AbortSignal) {
-  const response = await fetch(`${runPath(runId)}/events?after_seq=0`, { signal, cache: "no-store" });
+export async function fetchRunEvents(runId: string, signal: AbortSignal, afterSeq = 0) {
+  const response = await fetch(`${runPath(runId)}/events?after_seq=${afterSeq}`, { signal, cache: "no-store" });
   const data = await json<EventsResponse | ErrorResponse>(response);
   if (!response.ok || !data.ok || data.run_id !== runId) {
     throw new ApiError("Run event history unavailable", response.status);

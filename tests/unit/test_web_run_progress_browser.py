@@ -95,6 +95,105 @@ def browser():
             launched.close()
 
 
+def test_waterfall_model_usage_reconciles_live_budget_with_settlement_evidence(workbench, browser):
+    store, run_id, url = workbench
+    events = store.list_events(run_id)
+    horizon = events[-1].event_seq
+    settlements = [event.event_seq for event in events if event.event_type == "budget.settled"]
+    second_page_seq = settlements[-9]
+    path = f"{url}/api/runs/{run_id}/events"
+    page = browser.new_page()
+    reads, writes = [], []
+
+    def record(request):
+        if request.url.startswith(path):
+            reads.append(request.url)
+        if request.url.startswith(f"{url}/api/") and request.method != "GET":
+            writes.append(request.method)
+
+    page.on("request", record)
+    page.route(f"{path}?after_seq=0", lambda route: route.fulfill(status=503, json={}), times=1)
+    page.goto(f"{url}/?run={run_id}&lang=en#waterfall")
+    panel = page.get_by_role("region", name="Model usage")
+    expect = playwright.expect
+    expect(panel.get_by_text("41 / 120", exact=True)).to_be_visible()
+    expect(panel.get_by_text("142,270 / 2,000,000", exact=True)).to_be_visible()
+    distribution = panel.get_by_role("group", name="Token breakdown")
+    expect(distribution).to_contain_text("116,850")
+    expect(distribution).to_contain_text("25,420")
+    assert not reads
+
+    panel.locator("summary").press("Enter")
+    expect(panel.get_by_role("alert")).to_contain_text("Could not load call settlements")
+    panel.get_by_role("button", name="Retry", exact=True).click()
+    expect(panel).to_contain_text(f"Through event #{horizon} · 41 / 41 settlements recorded")
+    table = panel.get_by_role("table")
+    expect(table.get_by_role("columnheader", name="Cache read", exact=True)).to_be_visible()
+    expect(table.locator("tbody tr")).to_have_count(8)
+    panel.get_by_role("button", name="Older records").click()
+    expect(table.get_by_text(f"#{second_page_seq}", exact=True)).to_be_visible()
+    panel.get_by_role("button", name="Newer records").click()
+
+    store.reserve_llm_call(run_id, actor="athena:DESIGN", purpose="HIDDEN-LIVE-PURPOSE")
+    expect(panel.locator(".stat-cell").filter(has_text="Reserved calls")).to_contain_text("1")
+    store.settle_llm_call(
+        run_id, actor="athena:DESIGN", input_tokens=100, output_tokens=40,
+        reasoning_tokens=25, cache_read_tokens=100, cache_write_tokens=10,
+    )
+    fake_key = "sk-fixture-model-usage-private"
+    store.reserve_llm_call(run_id, actor=fake_key, purpose="HIDDEN-LIVE-PURPOSE")
+    store.settle_llm_call(run_id, actor=fake_key, unknown=True)
+    expect(panel.get_by_text("43 / 120", exact=True)).to_be_visible()
+    expect(panel.get_by_text("142,520 / 2,000,000", exact=True)).to_be_visible()
+    expect(panel.get_by_text("0.09%", exact=True)).to_be_visible()
+    unknown_calls = panel.locator(".stat-cell").filter(has_text="Calls with unknown outcomes")
+    expect(unknown_calls).to_contain_text("1")
+    expect(distribution).to_contain_text("Reasoning (output breakdown)25")
+    expect(panel).to_contain_text("43 / 43 settlements recorded")
+    assert f"{path}?after_seq={horizon}" in reads
+    selector = panel.get_by_role("combobox", name="Executor")
+    selector.select_option(label="athena:DESIGN")
+    expect(table.locator("tbody tr")).to_have_count(1)
+    expect(table.get_by_text("athena:DESIGN", exact=True)).to_be_visible()
+    expect(table.get_by_text("25", exact=True)).to_be_visible()
+    selector.select_option(label="Source omitted")
+    expect(table).to_contain_text("Unknown outcome")
+    expect(panel).not_to_contain_text(fake_key)
+    expect(panel).not_to_contain_text("HIDDEN-LIVE-PURPOSE")
+    assert not writes
+
+
+def test_waterfall_model_usage_hides_prior_run_and_handles_empty_ledger(workbench, browser):
+    store, run_id, url = workbench
+    empty_id = store.create_run(title="Empty usage ledger")
+    store.set_run_status(empty_id, RunStatus.RUNNING)
+    page = browser.new_page()
+    page.goto(f"{url}/?run={run_id}&lang=en#waterfall")
+    panel = page.get_by_role("region", name="Model usage")
+    expect = playwright.expect
+    expect(panel.get_by_text("41 / 120", exact=True)).to_be_visible()
+    held = []
+
+    def hold(route):
+        held.append((route, route.fetch()))
+
+    page.route(f"{url}/api/runs/{run_id}/events?after_seq=0", hold, times=1)
+    with page.expect_request(f"{url}/api/runs/{run_id}/events?after_seq=0"):
+        panel.locator("summary").click()
+    page.get_by_role("button", name="Back to Oracle Board").click()
+    page.locator(f".oracle-card[data-run-id='{empty_id}'] .oracle-card-trigger").click()
+    page.get_by_role("link", name="Execution waterfall").click()
+    expect(panel.get_by_text("No input recorded", exact=True)).to_be_visible()
+    panel.locator("summary").click()
+    expect(panel).to_contain_text("No call settlements are recorded for this run")
+    assert held
+    route, response = held.pop()
+    # Deliver the first Run's held response after switching Runs in the same browser page.
+    route.fulfill(response=response)
+    expect(panel).not_to_contain_text("41 / 120")
+    expect(panel.get_by_role("table")).to_have_count(0)
+
+
 def test_task_replay_freezes_horizon_and_reconstructs_only_observed_tasks(workbench, browser):
     store, run_id, url = workbench
     events = store.list_events(run_id)

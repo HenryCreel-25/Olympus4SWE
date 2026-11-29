@@ -4,6 +4,7 @@ import { useT } from "../i18n";
 import { formatDurationMs, localizeComposite, localizeEvidenceNote, statusMeta } from "../lib/labels";
 import type { Workbench, WorkbenchState } from "../state/workbench";
 import { DesignSpecCard, GoalSpecCard } from "./spec";
+import { ModelUsagePanel } from "./ModelUsagePanel";
 import { Badge, Notice } from "./ui";
 
 export function DesignView({ state }: { state: WorkbenchState }) {
@@ -141,6 +142,7 @@ export function MatrixView({ workbench, state }: { workbench: Workbench; state: 
 export function WaterfallView({ state }: { state: WorkbenchState }) {
   const t = useT();
   const turns = state.projection?.waterfall_turns || [];
+  const projection = state.projection;
   return (
     <section
       className="view"
@@ -155,6 +157,9 @@ export function WaterfallView({ state }: { state: WorkbenchState }) {
         </h2>
         <Badge id="waterfall-count">{t("{count} turns", { count: turns.length })}</Badge>
       </header>
+      {state.view === "waterfall" && projection && projection.run_id === state.runId && (
+        <ModelUsagePanel key={projection.run_id} projection={projection} />
+      )}
       <div className="waterfall" id="waterfall-list">
         {!turns.length ? (
           <Notice level="info">{t("当前运行尚无已记录的执行回合。")}</Notice>
