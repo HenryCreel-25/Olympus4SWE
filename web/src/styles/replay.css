@@ -20,12 +20,17 @@
 .replay-milestones { margin-block-end: var(--space-2); }
 .replay-milestones small { color: var(--text-muted); }
 .milestone-overview { border-block-start: 1px solid var(--rule); padding-block: var(--space-2) var(--space-3); }
-.milestone-categories .btn[aria-pressed="true"] { border-color: var(--accent); background: var(--surface-sunk); }
+.milestone-categories .btn[aria-pressed="true"], .milestone-overview .btn[aria-current="step"] {
+  border-color: var(--accent);
+  background: var(--surface-sunk);
+}
 .milestone-categories span, .milestone-overview small, .milestone-overview p { color: var(--text-muted); }
 .milestone-overview ul { display: grid; gap: var(--space-1); list-style: none; margin: var(--space-2) 0 0; padding: 0; }
 .milestone-overview li .btn { text-align: start; white-space: normal; }
 .replay-summary { justify-content: space-between; padding-block-end: var(--space-2); }
-.replay-downloads { padding-block-end: var(--space-3); }
+.replay-history { border-block-start: 1px solid var(--rule); }
+.replay-history-actions { justify-content: space-between; margin-block-end: var(--space-3); }
+.replay-downloads small { color: var(--text-muted); }
 .incident-card { border-block-start: 1px solid var(--rule); padding-block: var(--space-4); }
 .incident-card header strong { font-family: var(--face-mono); }
 #run-replay .incident-card h3 { font-size: var(--text-xl); }

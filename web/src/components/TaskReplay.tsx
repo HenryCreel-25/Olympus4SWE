@@ -34,7 +34,6 @@ function ReplayDialog({ runId, horizon, liveSeq, onExit }: {
 }) {
   const t = useT();
   const dialog = useRef<HTMLDialogElement>(null);
-  const sourceToggle = useRef<HTMLButtonElement>(null);
   const eventHeading = useRef<HTMLHeadingElement>(null);
   const focusSelected = useRef(false);
   const [index, setIndex] = useState<ReturnType<typeof indexReplay> | null>(null);
@@ -57,17 +56,17 @@ function ReplayDialog({ runId, horizon, liveSeq, onExit }: {
     return () => abort.abort();
   }, [runId, horizon, request]);
   const tasks = useMemo(() => index?.tasksAt(cursor) ?? [], [index, cursor]);
-  const through = raw ? cursor : horizon;
-  const groups = useMemo(() => index?.categoriesAt(through), [index, through]);
-  const incidents = useMemo(() => index?.incidentsAt(through) ?? [], [index, through]);
-  function openSource(seq: number, focusEvent = false) {
-    focusSelected.current = focusEvent;
+  const exportThrough = raw ? cursor : horizon;
+  const groups = useMemo(() => index?.categoriesAt(horizon), [index, horizon]);
+  const incidents = useMemo(() => index?.incidentsAt(horizon) ?? [], [index, horizon]);
+  function openSource(seq: number) {
+    focusSelected.current = true;
     setCursor(seq);
     setRaw(true);
-    if (focusEvent && raw && cursor === seq) {
+    if (raw && cursor === seq) {
       eventHeading.current?.focus();
       focusSelected.current = false;
-    } else if (!focusEvent) sourceToggle.current?.focus();
+    }
   }
   useEffect(() => {
     if (raw && focusSelected.current) {
@@ -105,18 +104,13 @@ function ReplayDialog({ runId, horizon, liveSeq, onExit }: {
         <button type="button" className="btn" onClick={() => setRequest(n => n + 1)}>{t("重试")}</button></div>
         : !index ? <p role="status">{t("正在读取事件…")}</p>
         : <>
+          <section aria-label={t("整体概览")}>
           <div className="replay-row replay-summary">
             <strong>{t("涉及 {n} 个故障任务", { n: incidents.length })}</strong>
-            <small>{t("截至事件 {n}", { n: through })}</small>
+            <small>{t("概览截至事件 {n}", { n: horizon })}</small>
             {liveSeq > horizon && <span className="badge" data-variant="live">{t("实时新增 {n} 条", { n: liveSeq - horizon })}</span>}
           </div>
-          <div className="replay-row replay-downloads" role="group" aria-label={t("导出复盘")}>
-            {(["md", "json"] as const).map(format => <button className="btn" key={format} type="button"
-              onClick={() => downloadReplayReport(buildReplayReport(runId, through, index, t), format, t)}>
-              {t(format === "md" ? "下载 Markdown" : "下载 JSON")}
-            </button>)}
-          </div>
-          {groups && <ReplayMilestoneOverview groups={groups} onEvent={seq => openSource(seq, true)} />}
+          {groups && <ReplayMilestoneOverview groups={groups} selectedSeq={raw ? cursor : undefined} onEvent={openSource} />}
           {!incidents.length && <p>{t("这段历史中没有记录到任务故障。")}</p>}
           {incidents.map(item => <article key={item.id} className="incident-card" aria-label={item.id}>
             <header className="replay-row"><strong>{item.id}</strong>
@@ -137,10 +131,22 @@ function ReplayDialog({ runId, horizon, liveSeq, onExit }: {
                 openSource(item.result!.seq);
               }}>{t(item.result.label)} · #{item.result.seq}</button> : t("尚未记录该任务后续通过验收")}</dd>
             </dl>
-            {through === horizon && <AttemptEvidence runId={runId} incident={item} onEvent={openSource} />}
+            <AttemptEvidence runId={runId} incident={item} onEvent={openSource} />
           </article>)}
-          <button ref={sourceToggle} type="button" className="btn" aria-expanded={raw} aria-controls="replay-source"
-            onClick={() => setRaw(value => !value)}>{t(raw ? "收起原始事件" : "查看原始事件")}</button>
+          </section>
+          <section className="replay-history" aria-labelledby="replay-history-heading">
+          <h3 id="replay-history-heading">{t("历史详情")}</h3>
+          <div className="replay-row replay-history-actions">
+            <button type="button" className="btn" aria-expanded={raw} aria-controls="replay-source"
+              onClick={() => setRaw(value => !value)}>{t(raw ? "收起原始事件" : "查看原始事件")}</button>
+            <div className="replay-row replay-downloads" role="group" aria-label={t("导出复盘")}>
+              <small>{t("报告截至事件 {n}", { n: exportThrough })}</small>
+              {(["md", "json"] as const).map(format => <button className="btn" key={format} type="button"
+                onClick={() => downloadReplayReport(buildReplayReport(runId, exportThrough, index, t), format, t)}>
+                {t(format === "md" ? "下载 Markdown" : "下载 JSON")}
+              </button>)}
+            </div>
+          </div>
           <div id="replay-source" hidden={!raw}>{raw && <>
           <section className="replay-controls" aria-label={t("回放位置")}>
             <div className="replay-row">
@@ -189,6 +195,7 @@ function ReplayDialog({ runId, horizon, liveSeq, onExit }: {
               })}</ul>}
           </section>
           </>}</div>
+          </section>
         </>}
     </dialog>
   );

@@ -5,8 +5,8 @@ import type { indexMilestones, MilestoneCategory } from "../lib/replayMilestones
 const PAGE_SIZE = 4;
 type Groups = ReturnType<ReturnType<typeof indexMilestones>["categoriesAt"]>;
 
-export function ReplayMilestoneOverview({ groups, onEvent }: {
-  groups: Groups; onEvent: (seq: number) => void;
+export function ReplayMilestoneOverview({ groups, selectedSeq, onEvent }: {
+  groups: Groups; selectedSeq?: number; onEvent: (seq: number) => void;
 }) {
   const t = useT();
   const [category, setCategory] = useState<MilestoneCategory>();
@@ -24,7 +24,8 @@ export function ReplayMilestoneOverview({ groups, onEvent }: {
     </div>
     {group.count ? <ul aria-label={t(group.category)}>
       {group.recent(current * PAGE_SIZE, PAGE_SIZE).map(stop =>
-        <li key={stop.seq}><button className="btn" type="button" onClick={() => onEvent(stop.seq)}>
+        <li key={stop.seq}><button className="btn" type="button"
+          aria-current={selectedSeq === stop.seq ? "step" : undefined} onClick={() => onEvent(stop.seq)}>
           <code>#{stop.seq}</code> {t(stop.label)}
           {stop.target && <> · {stop.target}</>}{stop.actor && <> · {stop.actor}</>}
         </button></li>)}

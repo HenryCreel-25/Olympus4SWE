@@ -130,17 +130,17 @@ def test_task_replay_freezes_horizon_and_reconstructs_only_observed_tasks(workbe
     expect(source).to_have_attribute("aria-expanded", "false")
     expect(dialog.get_by_role("slider")).to_have_count(0)
     incident.get_by_role("button", name=f"任务执行受阻 · #{blocked.event_seq}").click()
-    expect(dialog.get_by_role("button", name="查看尝试证据")).to_have_count(0)
+    expect(incident.get_by_role("button", name="查看尝试证据")).to_be_visible()
     tasks = dialog.get_by_role("region", name="已观测任务")
     expect(tasks).to_contain_text("T03-R1")
     expect(dialog.get_by_role("slider")).to_have_value(str(blocked.event_seq))
     dialog.get_by_role("button", name="上一步").click()
     expect(tasks).not_to_contain_text("T03-R1")
-    expect(incident).to_have_count(0)
-    source.click()
     expect(incident).to_contain_text("同一候补者被递补 2 次")
     source.click()
-    expect(incident).to_have_count(0)
+    expect(tasks).to_have_count(0)
+    source.click()
+    expect(tasks).not_to_contain_text("T03-R1")
     dialog.get_by_role("button", name="下一步").click()
     row = tasks.get_by_role("listitem").filter(has_text="T03-R1")
     expect(row).to_contain_text("阻塞")
@@ -203,19 +203,25 @@ def test_failure_review_groups_retries_and_requires_task_acceptance(workbench, b
     expect(dialog).not_to_contain_text("sk-fixture")
     expect(dialog).not_to_contain_text("private hint")
     before.get_by_role("button").click()
-    expect(row).not_to_contain_text("Task accepted")
-    expect(row).not_to_contain_text("New execution lease acquired")
+    expect(row).to_contain_text("Task accepted")
+    expect(after).to_be_visible()
+    expect(dialog.get_by_role("slider")).to_have_value("9")
+    selected = dialog.get_by_role("region", name="Selected event")
+    expect(selected).to_contain_text("Task execution blocked")
     dialog.get_by_role("button", name="Hide source events").click()
     row.get_by_role("button", name="Task accepted", exact=False).click()
     expect(page.get_by_role("region", name="Selected event")).to_contain_text("task.accepted")
 
 
 def test_milestone_overview_exposes_campus_evidence_by_category(workbench, browser):
-    _, run_id, url = workbench
+    store, run_id, url = workbench
+    horizon = store.list_events(run_id)[-1].event_seq
     page = browser.new_page()
     page.goto(f"{url}/?run={run_id}&lang=zh")
     page.get_by_role("button", name="故障复盘").click()
     dialog = page.get_by_role("dialog", name="故障复盘")
+    summary = dialog.get_by_role("region", name="整体概览")
+    history = dialog.get_by_role("region", name="历史详情")
     overview = dialog.get_by_role("region", name="关键节点总览")
     expect = playwright.expect
     expect(dialog.get_by_role("slider")).to_have_count(0)
@@ -233,11 +239,22 @@ def test_milestone_overview_exposes_campus_evidence_by_category(workbench, brows
     expect(selected).to_contain_text("agent.swimlane")
     expect(dialog.get_by_role("article", name="T03-R1")).to_contain_text("尚无验收结果")
     overview.get_by_role("button", name="审批 2").click()
-    overview.get_by_role("button", name=re.compile(r"#5.*任务计划已批准")).click()
+    approval = overview.get_by_role("button", name=re.compile(r"#5.*任务计划已批准"))
+    approval.click()
     expect(selected.get_by_role("heading")).to_have_text("任务计划已批准 #5")
-    expect(overview.get_by_role("button", name="故障 0")).to_be_visible()
-    expect(overview.get_by_role("button", name="审查与验收 0")).to_be_visible()
-    expect(dialog.get_by_role("article", name="T03-R1")).to_have_count(0)
+    expect(approval).to_have_attribute("aria-current", "step")
+    expect(summary).to_contain_text(f"概览截至事件 {horizon}")
+    expect(summary).to_contain_text("涉及 1 个故障任务")
+    expect(summary.get_by_role("article", name="T03-R1")).to_be_visible()
+    expect(history).to_contain_text("报告截至事件 5")
+    expect(history.get_by_role("region", name="已观测任务")).not_to_contain_text("T03-R1")
+    expect(overview.get_by_role("button", name="审查与验收 4")).to_be_visible()
+    overview.get_by_role("button", name="故障 1").press("Enter")
+    failure = overview.get_by_role("button", name=re.compile(r"#9.*任务执行受阻"))
+    failure.press("Enter")
+    expect(failure).to_have_attribute("aria-current", "step")
+    expect(selected.get_by_role("heading")).to_have_text("任务执行受阻 #9")
+    expect(history.get_by_role("region", name="已观测任务")).to_contain_text("T03-R1")
 
 
 def test_replay_downloads_share_cursor_bounded_evidence_and_omit_private_fields(workbench, browser):
@@ -316,13 +333,13 @@ def test_replay_downloads_share_cursor_bounded_evidence_and_omit_private_fields(
     assert r"\[example\]\(contact me\) \*bold\*" in full_md
 
     overview.get_by_role("button", name=re.compile(r"#5.*Task plan approved")).click()
+    expect(export).to_contain_text("Report through event #5")
     _, plan = reports(5)
     assert [stop["event_seq"] for stop in plan["milestones"]] == [3, 5]
     assert plan["incidents"] == []
 
-    dialog.get_by_role("button", name="Next milestone").click()
-    dialog.get_by_role("button", name="Next milestone").click()
-    dialog.get_by_role("button", name="Next milestone").click()
+    overview.get_by_role("button", name=re.compile(r"^Failures ")).click()
+    overview.get_by_role("button", name=re.compile(r"#9.*Task execution blocked")).click()
     fault_md, fault = reports(9)
     assert fault["incidents"] == [{
         "task_id": "T03-R1",
@@ -339,6 +356,9 @@ def test_replay_downloads_share_cursor_bounded_evidence_and_omit_private_fields(
     empty_md, empty = reports(0)
     assert empty["milestones"] == empty["incidents"] == []
     assert "No event yet" in empty_md
+    dialog.get_by_role("button", name="Hide source events").click()
+    expect(export).to_contain_text(f"Report through event #{end}")
+    assert json.loads(download("JSON", "json", end)) == full
     assert not writes
 
 
@@ -398,15 +418,19 @@ def test_milestone_navigation_skips_routine_events_and_freezes_results(workbench
     expect(cursor).to_have_value(str(review))
     expect(selected).to_contain_text("Independent review passed")
     card = dialog.get_by_role("article", name="T03-R1")
-    expect(card).to_contain_text("No acceptance recorded")
+    expect(card).to_contain_text("Task accepted")
+    tasks = dialog.get_by_role("region", name="Observed task records")
+    execution = tasks.get_by_role("listitem").filter(has_text="T03-R1").filter(has_text="tester")
+    expect(execution).to_contain_text("Running")
     prev.click()
     expect(cursor).to_have_value(str(leased))
     expect(selected).to_contain_text("Retry started")
     prev.press("Enter")
     expect(cursor).to_have_value(str(request))
     expect(selected).to_contain_text("Human retry requested")
-    expect(overview.get_by_role("button", name="Retry 0")).to_be_visible()
-    expect(card).not_to_contain_text("New execution lease acquired")
+    expect(overview.get_by_role("button", name="Retry 1")).to_be_visible()
+    expect(card).to_contain_text("New execution lease acquired")
+    expect(selected).not_to_contain_text("Retry started")
     cursor.press("ArrowRight")
     expect(cursor).to_have_value(str(request + 1))
     cursor.press("Shift+ArrowRight")
