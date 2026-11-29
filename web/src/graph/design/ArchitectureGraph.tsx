@@ -13,7 +13,13 @@ import type { ArchitectureGraphProps } from "../types";
 
 type Structure = Pick<ArchitectureGraphProps, "nodes" | "edges">;
 type Layout = Geometry & { signature: string; mode: LayoutMode };
-type ModuleNode = Node<{ label: string; active: boolean; dim: boolean; select: () => void }, "module">;
+type ModuleNode = Node<{
+  label: string;
+  requirements: string[];
+  active: boolean;
+  relation?: "related" | "dim";
+  select: () => void;
+}, "module">;
 type InterfaceEdge = Edge<OrthogonalEdgeData & {
   contract: string; active: boolean; select: () => void;
 }, "contract">;
@@ -46,10 +52,13 @@ function ModuleCard({ id, data }: NodeProps<ModuleNode>) {
   return <div className="ag-design-node">
     <Handle type="target" position={Position.Left} className="ag-handle" />
     <button type="button" className="ag-card ag-design-module nodrag nopan" data-module-id={id}
-      aria-pressed={data.active} data-lineage={data.dim ? "dim" : undefined}
-      title={data.label} onClick={data.select}>
+      aria-pressed={data.active} data-lineage={data.relation}
+      aria-label={id + " " + data.label} title={data.label} onClick={data.select}>
       <span className="ag-card-id">{id}</span>
       <strong className="ag-design-module-name">{data.label}</strong>
+      {data.requirements.length > 0 && <span className="ag-card-meta" title={data.requirements.join(" · ")}>
+        {data.requirements.join(" · ")}
+      </span>}
     </button>
     <Handle type="source" position={Position.Right} className="ag-handle" />
   </div>;
@@ -85,7 +94,9 @@ function ContractLink(props: EdgeProps<InterfaceEdge>) {
     <EdgeLabelRenderer>
       <button type="button" className="btn ag-design-link nodrag nopan"
         style={{ left: center.x, top: center.y }} title={name} aria-label={name}
-        aria-pressed={data.active} onClick={data.select}>{data.contract}</button>
+        aria-pressed={data.active} data-lineage={data.lineage} onClick={data.select}>
+        <span>{data.contract}</span>
+      </button>
     </EdgeLabelRenderer>
   </>;
 }
@@ -115,8 +126,9 @@ export function ArchitectureGraph({ runId, nodes, edges, selection, onSelect, co
     id: node.id, type: "module", position: current.positions.get(node.id) ?? { x: 0, y: 0 },
     width: CARD_W, height: current.heights.get(node.id),
     data: {
-      label: node.name, active: selection?.kind === "module" && selection.id === node.id,
-      dim: related.size > 0 && !related.has(node.id),
+      label: node.name, requirements: node.requirements,
+      active: selection?.kind === "module" && selection.id === node.id,
+      relation: related.size ? (related.has(node.id) ? "related" : "dim") : undefined,
       select: () => onSelect({ kind: "module", id: node.id }),
     },
   })) : [];
@@ -135,7 +147,7 @@ export function ArchitectureGraph({ runId, nodes, edges, selection, onSelect, co
     };
   }) : [];
   return <GraphCanvas graph="architecture" layout={current}
-    height={frameHeight(current?.height ?? 0, 320, 492)} minFitZoom={0.56}
+    height={frameHeight(current?.height ?? 0, 280, 480)} minFitZoom={0.56}
     ariaLabel={t("模块与接口关系图")} nodes={moduleNodes} edges={contractEdges}
     nodeTypes={moduleTypes} edgeTypes={interfaceTypes} markerPrefix={prefix} controller={controller} />;
 }

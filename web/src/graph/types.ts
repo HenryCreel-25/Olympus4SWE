@@ -60,7 +60,7 @@ export type ArchitectureSelection = { kind: "module" | "interface"; id: string }
 
 export interface ArchitectureGraphProps {
   runId: string;
-  nodes: { id: string; name: string }[];
+  nodes: { id: string; name: string; requirements: string[] }[];
   edges: { id: string; source: string; target: string; contract: string }[];
   selection?: ArchitectureSelection;
   onSelect: (selection: ArchitectureSelection) => void;

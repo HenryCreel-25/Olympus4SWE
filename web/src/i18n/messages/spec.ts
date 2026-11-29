@@ -1,6 +1,7 @@
 /** Copy for the spec surface. Chinese keys map to EN; English keys map to ZH. */
 export const EN: Record<string, string> = {
   "模块与接口": "Modules and interfaces",
+  "{modules} 个模块 · {interfaces} 个接口": "{modules} modules · {interfaces} interfaces",
   "架构结构视图": "Architecture views",
   "架构表格": "Architecture tables",
   "模块依赖图": "Module dependency graph",
@@ -8,6 +9,7 @@ export const EN: Record<string, string> = {
   "箭头由接口提供模块指向调用模块。": "Arrows run from interface providers to callers.",
   "此规格尚未记录可绘制的模块。": "This specification has no modules to draw.",
   "架构关系详情": "Architecture details",
+  "在图中选择模块或接口，即可查看对应的设计和任务。": "Select a module or interface in the graph to inspect its design and tasks.",
   "定位模块或接口": "Find a module or interface",
   "选择模块或接口": "Select a module or interface",
   "接口 {id} · {provider} → {consumer}": "Interface {id} · {provider} → {consumer}",

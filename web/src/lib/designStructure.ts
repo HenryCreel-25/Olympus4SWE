@@ -22,5 +22,8 @@ export function designStructure(design: DesignSpec) {
         source: contract.provider_module_id, target: consumer, contract: contract.id });
     }
   }
-  return { modules, contracts, edges, nodes: Array.from(modules.values(), ({ id, name }) => ({ id, name })) };
+  const nodes = Array.from(modules.values(), module => ({
+    id: module.id, name: module.name, requirements: module.requirement_refs || [],
+  }));
+  return { modules, contracts, edges, nodes };
 }

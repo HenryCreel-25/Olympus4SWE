@@ -1132,7 +1132,9 @@ def test_architecture_graph_opens_bound_module_interface_and_task_evidence(workb
     show_graph.click()
     expect(graph).to_have_attribute("data-layout", "elk", timeout=20_000)
     expect(section.get_by_role("table")).to_have_count(0)
+    expect(section).to_contain_text("3 modules · 3 interfaces")
     catalog = graph.locator('[data-module-id="CATALOG"]')
+    expect(catalog).to_contain_text("R1")
     catalog.press("Enter")
     expect(catalog).to_have_attribute("aria-pressed", "true")
     details = section.get_by_role("region", name="Architecture details")
@@ -1155,6 +1157,25 @@ def test_architecture_graph_opens_bound_module_interface_and_task_evidence(workb
     expect(details.get_by_role("button", name="Open task T01")).to_have_count(0)
     task = details.get_by_role("button", name="Open task T02")
     expect(task).to_be_visible()
+
+    # Selection must stay visible as the layout switches from columns to stacked panels.
+    desktop_graph = graph.bounding_box()
+    desktop_details = details.bounding_box()
+    assert desktop_graph and desktop_details
+    assert desktop_graph["x"] + desktop_graph["width"] <= desktop_details["x"]
+    page.locator("#theme-toggle").click()
+    expect(page.locator("html")).to_have_attribute("data-theme", "dark")
+    expect(edge).to_have_attribute("aria-pressed", "true")
+    accent = _token(page, "--accent")
+    expect(arrow).to_have_css("stroke", accent)
+    expect(graph.locator('.ag-arrow[data-tone="critical"] path')).to_have_css("fill", accent)
+    page.set_viewport_size({"width": 860, "height": 900})
+    narrow_graph = graph.bounding_box()
+    narrow_details = details.bounding_box()
+    assert narrow_graph and narrow_details
+    assert narrow_graph["y"] + narrow_graph["height"] <= narrow_details["y"]
+    expect(task).to_be_visible()
+    page.set_viewport_size({"width": 1600, "height": 1000})
 
     picker = details.get_by_label("Find a module or interface")
     picker.select_option("interface:I-PUBLIC")
