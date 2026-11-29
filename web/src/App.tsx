@@ -17,6 +17,7 @@ import { TopologyView } from "./components/TopologyView";
 import { DesignView, MatrixView, WaterfallView } from "./components/Views";
 import { WorkspaceDialog } from "./components/WorkspaceDialog";
 import { useT } from "./i18n";
+import type { RunEvidence } from "./lib/runComparison";
 import { useWorkbench, type Workbench } from "./state/workbench";
 
 const DOCK_MIN = 320;
@@ -68,6 +69,7 @@ export function App({ workbench }: { workbench: Workbench }) {
   const cockpit = useRef<HTMLDivElement>(null);
   const [replay, setReplay] = useState<{ runId: string; horizon: number; seq?: number } | null>(null);
   const projection = state.projection?.run_id === state.runId ? state.projection : null;
+  const eventSeq = state.eventFocus?.runId === state.runId ? state.eventFocus?.seq : undefined;
 
   function openReplay(seq?: number) {
     if (projection && (seq === undefined || (seq >= 1 && seq <= projection.latest_event_seq))) {
@@ -78,6 +80,16 @@ export function App({ workbench }: { workbench: Workbench }) {
   useEffect(() => {
     if (replay && (state.activeSurface !== "oracle" || state.runId !== replay.runId)) setReplay(null);
   }, [replay, state.activeSurface, state.runId]);
+
+  function openCompareEvidence(runId: string, evidence: RunEvidence) {
+    if (evidence.view === "delivery") {
+      workbench.openDeliveryEvidence(runId);
+      return;
+    }
+    workbench.openOracleTab(runId, {
+      view: evidence.view, eventSeq: evidence.view === "events" ? evidence.seq : undefined,
+    });
+  }
 
   useBoardStream(
     {
@@ -118,6 +130,7 @@ export function App({ workbench }: { workbench: Workbench }) {
             state={state}
             footerSlot={<PantheonDock workbench={workbench} state={state} />}
             onQuickRule={(runId) => workbench.openQuickDrawer(runId)}
+            onCompareEvidence={openCompareEvidence}
           />
         ) : (
           <main id="stage" className="scroller">
@@ -132,7 +145,8 @@ export function App({ workbench }: { workbench: Workbench }) {
             <MatrixView workbench={workbench} state={state} />
             <WaterfallView state={state} workbench={workbench} onReplay={openReplay} />
             {state.view === "events" && projection && (
-              <EventBrowser key={projection.run_id} projection={projection} workbench={workbench} onReplay={openReplay} />
+              <EventBrowser key={`${projection.run_id}:${eventSeq ?? ""}`} projection={projection}
+                workbench={workbench} onReplay={openReplay} initialSeq={eventSeq} />
             )}
             <footer className="stage-foot">
               <span id="foot-note">

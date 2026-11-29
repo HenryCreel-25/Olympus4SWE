@@ -1,17 +1,22 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 
 import type { BallHolder, RunSummary } from "../api/types";
 import { useT } from "../i18n";
 import { GOD_META } from "../lib/labels";
+import type { RunEvidence } from "../lib/runComparison";
 import type { BoardModeFilter, Workbench, WorkbenchState } from "../state/workbench";
 import { OracleCard } from "./OracleCard";
+import { RunComparison } from "./RunComparison";
 
 export interface OracleBoardProps {
   workbench: Workbench;
   state: WorkbenchState;
   onQuickRule?: (runId: string) => void;
   footerSlot?: ReactNode;
+  onCompareEvidence: (runId: string, evidence: RunEvidence) => void;
 }
+
+const MAX_COMPARE_RUNS = 4;
 
 const MODE_FILTERS: { id: BoardModeFilter; label: string }[] = [
   { id: "all", label: "All" },
@@ -51,8 +56,12 @@ export function OracleBoard({
   state,
   onQuickRule,
   footerSlot,
+  onCompareEvidence,
 }: OracleBoardProps) {
   const t = useT();
+  const [pickingRuns, setPickingRuns] = useState(false);
+  const [chosenIds, setChosenIds] = useState<string[]>([]);
+  const [comparedRuns, setComparedRuns] = useState<RunSummary[] | null>(null);
   const openTabSet = new Set(state.openTabs);
   const selectedWorkspace = state.selectedWorkspaceId
     ? state.workspaces.find((ws) => ws.workspace_id === state.selectedWorkspaceId)
@@ -65,6 +74,12 @@ export function OracleBoard({
 
   const activeRuns = modeFiltered.filter((run) => !run.is_archived);
   const archivedRuns = modeFiltered.filter((run) => run.is_archived || run.ball_holder === "done");
+  const visibleRuns = state.showArchived ? archivedRuns : activeRuns;
+  const selectedRuns = chosenIds.flatMap(id => {
+    const run = visibleRuns.find(item => item.run_id === id);
+    return run ? [run] : [];
+  });
+  const selectedIds = selectedRuns.map(run => run.run_id);
   const activeCount = activeRuns.filter((run) => run.ball_holder !== "done").length;
   const connection = workbench.connectionText();
   const activeGodMeta = state.selectedGodFilter ? GOD_META[state.selectedGodFilter] : null;
@@ -79,6 +94,18 @@ export function OracleBoard({
     agent: activeRuns.filter((run) => run.ball_holder === "agent"),
     done: activeRuns.filter((run) => run.ball_holder === "done"),
   };
+
+  function compareCheckbox(run: RunSummary) {
+    if (!pickingRuns) return undefined;
+    const selected = selectedIds.includes(run.run_id);
+    return <label className="compare-select">
+      <input type="checkbox" checked={selected} disabled={!selected && selectedIds.length >= MAX_COMPARE_RUNS}
+        aria-label={t("选择 {title} 进行对比", { title: run.title })}
+        onChange={event => setChosenIds(event.currentTarget.checked
+          ? [...selectedIds, run.run_id] : selectedIds.filter(id => id !== run.run_id))} />
+      {t("加入对比")}
+    </label>;
+  }
 
   return (
     <main id="oracle-board" className="board-shell" aria-label={t("Oracle Board")}>
@@ -118,6 +145,10 @@ export function OracleBoard({
               </button>
             ))}
           </div>
+          <button type="button" className="btn" aria-pressed={pickingRuns}
+            onClick={() => { setPickingRuns(!pickingRuns); setChosenIds([]); }}>
+            {t(pickingRuns ? "取消对比选择" : "比较运行")}
+          </button>
           <button
             type="button"
             className="btn btn-accent"
@@ -128,6 +159,13 @@ export function OracleBoard({
           </button>
         </div>
       </header>
+
+      {pickingRuns && <div className="board-filter-bar compare-selection">
+        <span role="status">{t("已选 {count} / {max} 条运行", { count: selectedIds.length, max: MAX_COMPARE_RUNS })}</span>
+        <span>{t("勾选 2–4 条运行查看对比。")}</span>
+        <button type="button" className="btn btn-accent" disabled={selectedIds.length < 2}
+          onClick={() => setComparedRuns(selectedRuns)}>{t("对比所选运行")}</button>
+      </div>}
 
       {activeGodMeta && !footerSlot ? (
         <div className="board-filter-bar" role="status">
@@ -176,6 +214,7 @@ export function OracleBoard({
                     dimmed={dimmed}
                     highlighted={highlighted}
                     onOpenTab={(id) => workbench.openOracleTab(id)}
+                    actionSlot={compareCheckbox(run)}
                   />
                 );
               })}
@@ -221,6 +260,7 @@ export function OracleBoard({
                             highlighted={highlighted}
                             onOpenTab={(id) => workbench.openOracleTab(id)}
                             onQuickRule={onQuickRule}
+                            actionSlot={compareCheckbox(run)}
                           />
                         );
                       })
@@ -236,6 +276,8 @@ export function OracleBoard({
       )}
 
       {footerSlot ? <div className="board-footer-slot">{footerSlot}</div> : null}
+      {comparedRuns && <RunComparison runs={comparedRuns} onClose={() => setComparedRuns(null)}
+        onEvidence={onCompareEvidence} />}
     </main>
   );
 }

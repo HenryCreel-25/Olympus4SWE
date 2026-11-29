@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
-import { fetchRunEvents } from "./client";
+import { fetchRunEvents, requireEventPrefix } from "./client";
 import type { RunEvent } from "./types";
 
 type History<Row> = { through: number; rows: Row[] };
@@ -25,9 +25,7 @@ export function useRunEventHistory<Row>(runId: string, latestSeq: number, enable
     pending.current = controller;
     fetchRunEvents(runId, controller.signal, after).then(events => {
       if (controller.signal.aborted) return;
-      const prefix = events.filter(event => event.event_seq <= latestSeq);
-      if (prefix.length !== latestSeq - after || prefix.some((event, index) =>
-        event.run_id !== runId || event.event_seq !== after + index + 1)) throw new Error("Incomplete event history");
+      const prefix = requireEventPrefix(events, runId, latestSeq, after);
       const added: Row[] = [];
       for (const event of prefix) {
         const row = project(event);

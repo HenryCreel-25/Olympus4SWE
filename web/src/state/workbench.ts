@@ -184,6 +184,7 @@ export interface WorkbenchState {
   runId: string | null;
   projection: RunProjection | null;
   view: View;
+  eventFocus: { runId: string; seq: number } | null;
   selectedTaskId: string | null;
   workflowNode: string | null;
   deliveryEvidence: DeliverySelection | null;
@@ -353,6 +354,7 @@ export class Workbench {
       queryRun && !storedTabs.includes(queryRun) ? [queryRun, ...storedTabs] : storedTabs;
     this.state = {
       activeSurface: queryRun ? "oracle" : "board",
+      eventFocus: null,
       workspaces: [],
       selectedWorkspaceId: null,
       boardModeFilter: "all",
@@ -615,11 +617,14 @@ export class Workbench {
     }
   }
 
-  openOracleTab(runId: string): void {
+  openOracleTab(runId: string, target?: { view: View; eventSeq?: number }): void {
     if (!runId) return;
     this.userNavigated = true;
     this.closedTabIds.delete(runId);
     const s = this.state;
+    if (target) s.view = target.view;
+    s.eventFocus = target?.view === "events" && target.eventSeq
+      ? { runId, seq: target.eventSeq } : null;
     if (!s.openTabs.includes(runId)) {
       this.persistTabs([...s.openTabs, runId]);
     }
@@ -990,6 +995,7 @@ export class Workbench {
 
   setView(view: View): void {
     this.state.view = view;
+    this.state.eventFocus = null;
     this.syncUrl();
     this.commit();
   }

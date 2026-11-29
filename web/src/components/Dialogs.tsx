@@ -37,12 +37,14 @@ export function NativeDialog({
   id,
   labelledBy,
   onClose,
+  autoOpen = false,
   lightDismissFallback = false,
   children,
 }: {
   id: string;
   labelledBy: string;
   onClose: (returnValue: string) => void;
+  autoOpen?: boolean;
   /** Emulate `closedby="any"` light dismiss where the browser lacks `HTMLDialogElement.closedBy`. */
   lightDismissFallback?: boolean;
   children: ReactNode;
@@ -73,11 +75,12 @@ export function NativeDialog({
     const needsFallback = lightDismissFallback && !("closedBy" in HTMLDialogElement.prototype);
     dialog.addEventListener("close", handleClose);
     if (needsFallback) dialog.addEventListener("click", handleClick);
+    if (autoOpen && !dialog.open) dialog.showModal();
     return () => {
       dialog.removeEventListener("close", handleClose);
       if (needsFallback) dialog.removeEventListener("click", handleClick);
     };
-  }, [lightDismissFallback]);
+  }, [autoOpen, lightDismissFallback]);
 
   return (
     <dialog ref={ref} id={id} aria-labelledby={labelledBy} {...{ closedby: "any" }}>

@@ -15,6 +15,7 @@ import type {
   FilesystemBrowseResponse,
   ProvidersResponse,
   RecordedAttemptArtifacts,
+  RunEvent,
   RunListResponse,
   RunProjection,
   RunProjectionResponse,
@@ -168,8 +169,8 @@ export async function seedDemo(): Promise<void> {
   await fetch("/api/seed-demo", { method: "POST", body: "{}" });
 }
 
-export async function fetchSnapshot(runId: string): Promise<RunProjection> {
-  const response = await fetch(runPath(runId), { cache: "no-store" });
+export async function fetchSnapshot(runId: string, signal?: AbortSignal): Promise<RunProjection> {
+  const response = await fetch(runPath(runId), { signal, cache: "no-store" });
   const data = await json<RunProjectionResponse | ErrorResponse>(response);
   if (!response.ok || !data.ok || data.projection.run_id !== runId) {
     throw new ApiError((!data.ok && data.error) || tr("加载运行快照失败"), response.status);
@@ -184,6 +185,13 @@ export async function fetchRunEvents(runId: string, signal: AbortSignal, afterSe
     throw new ApiError("Run event history unavailable", response.status);
   }
   return data.events;
+}
+
+export function requireEventPrefix(events: readonly RunEvent[], runId: string, through: number, after = 0) {
+  const prefix = events.filter(event => event.event_seq <= through);
+  if (prefix.length !== through - after || prefix.some((event, index) =>
+    event.run_id !== runId || event.event_seq !== after + index + 1)) throw new Error("Incomplete event history");
+  return prefix;
 }
 
 export async function createRun(body: CreateRunBody): Promise<CreateRunResponse> {

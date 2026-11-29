@@ -17,15 +17,15 @@ const filters = [
 ] as const;
 type Filter = typeof filters[number][0];
 
-export function EventBrowser({ projection, workbench, onReplay }: {
-  projection: RunProjection; workbench: Workbench; onReplay: (seq: number) => void;
+export function EventBrowser({ projection, workbench, onReplay, initialSeq }: {
+  projection: RunProjection; workbench: Workbench; onReplay: (seq: number) => void; initialSeq?: number;
 }) {
   const { locale, t } = useI18n();
   const { history, failed, loading, retry } = useRunEventHistory(
     projection.run_id, projection.latest_event_seq, true, eventEvidence,
   );
-  const [all, setAll] = useState(false);
-  const [search, setSearch] = useState("");
+  const [all, setAll] = useState(initialSeq !== undefined);
+  const [search, setSearch] = useState(initialSeq === undefined ? "" : `#${initialSeq}`);
   const [selected, setSelected] = useState<Partial<Record<Filter, string>>>({});
   const [page, setPage] = useState(0);
   const rows = useMemo(() => history?.rows ?? projection.events

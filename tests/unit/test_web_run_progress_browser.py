@@ -1113,6 +1113,133 @@ def _save_architecture_graph_fixture(store):
     return run_id, design
 
 
+def test_board_compares_only_selected_runs_and_opens_recorded_evidence(workbench, browser):
+    store, _, url = workbench
+    first = store.create_run(title="Repaired reservation", workflow_name="full_sdlc_tdd")
+    second = store.create_run(title="Legacy report", workflow_name="full_sdlc_tdd")
+    extras = [store.create_run(title=f"Extra run {index}") for index in range(3)]
+    store.reserve_llm_call(first, actor="hephaestus", purpose="reserve")
+    store.settle_llm_call(first, actor="hephaestus", input_tokens=80,
+                          output_tokens=30, cache_read_tokens=20)
+    store.set_run_status(first, RunStatus.RUNNING)
+    fake_key = "sk-fixture-private-compare"
+    leased = {"task_id": "T01", "attempt": 2, "lease_generation": 2}
+    for kind, payload in (
+        ("task.retried_by_human", {"task_id": "T01", "hint": fake_key}),
+        ("task.leased", leased),
+        ("task.leased", leased),
+        ("task.escape_hatch_rejected", {"task_id": "T01", "api_key": fake_key}),
+    ):
+        store.append_event(
+            run_id=first, stage="orchestrate", actor="hephaestus", event_type=kind, payload=payload,
+        )
+    store.set_run_status(first, RunStatus.COMPLETED)
+    # A legacy terminal snapshot lacks its matching terminal event.
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute("UPDATE runs SET status = ? WHERE run_id = ?", ("completed", second))
+
+    page = browser.new_page(viewport={"width": 1500, "height": 900})
+    page.goto(f"{url}/?lang=en")
+    expect = playwright.expect
+    board = page.locator("#oracle-board")
+    reads, writes = [], []
+
+    def capture(request):
+        if re.fullmatch(rf"{re.escape(url)}/api/runs/[^/?]+(?:/events\?after_seq=0)?", request.url):
+            reads.append(request.url)
+        if request.url.startswith(f"{url}/api/") and request.method != "GET":
+            writes.append(request.method)
+
+    page.on("request", capture)
+    brownfield = page.locator('[data-mode-filter="brownfield"]')
+    brownfield.click()
+    board.get_by_role("button", name="Compare runs", exact=True).click()
+    compare = board.get_by_role("button", name="Compare selected runs")
+    expect(compare).to_be_disabled()
+
+    def checkbox(run_id):
+        return board.locator(f'[data-run-id="{run_id}"]').get_by_role("checkbox")
+
+    checkbox(first).check()
+    expect(compare).to_be_disabled()
+    checkbox(second).check()
+    checkbox(extras[0]).check()
+    checkbox(extras[1]).check()
+    expect(checkbox(extras[2])).to_be_disabled()
+    checkbox(extras[0]).uncheck()
+    checkbox(extras[1]).uncheck()
+    assert not reads
+
+    first_events = f"{url}/api/runs/{first}/events?after_seq=0"
+    second_events = f"{url}/api/runs/{second}/events?after_seq=0"
+
+    def add_future_event(route):
+        store.append_event(run_id=first, stage="orchestrate", actor="hephaestus",
+                           event_type="task.escape_hatch_rejected", payload={"task_id": "T02"})
+        route.continue_()
+
+    page.route(first_events, add_future_event, times=1)
+
+    def omit_history(route):
+        route.fulfill(status=200, json={"ok": True, "run_id": second, "events": []})
+
+    page.route(second_events, omit_history, times=1)
+    compare.click()
+    dialog = page.get_by_role("dialog", name="Run comparison")
+    headings = dialog.get_by_role("columnheader")
+    expect(headings).to_have_count(3)
+    expect(headings.filter(has_text="Legacy report")).to_contain_text("Event history unavailable")
+    repaired_heading = headings.filter(has_text="Repaired reservation")
+    expect(repaired_heading).to_contain_text("Loaded through event #")
+
+    def cell(row, run_id):
+        return dialog.get_by_role("row").filter(
+            has=page.get_by_role("rowheader", name=row, exact=True),
+        ).locator(f'td[data-compare-run="{run_id}"]')
+
+    expect(cell("Settled calls", first)).to_contain_text("1")
+    expect(cell("Total tokens", first)).to_contain_text("130")
+    expect(cell("Cache hit rate", first)).to_contain_text("20%")
+    expect(cell("Started task retries", first)).to_contain_text("1")
+    expect(cell("Escape-hatch rejections", first)).to_contain_text("1")
+    expect(cell("Escape-hatch rejections", second)).to_have_text("—")
+    expect(cell("Cache hit rate", second)).to_have_text("—")
+    expect(dialog).not_to_contain_text(fake_key)
+    assert set(reads) == {
+        first_events, second_events, f"{url}/api/runs/{first}", f"{url}/api/runs/{second}",
+    }
+    dialog.get_by_role("button", name="Retry loading Legacy report").click()
+    expect(cell("Escape-hatch rejections", second)).to_have_text("0")
+    expect(cell("Elapsed time", second)).to_have_text("—")
+    assert reads.count(first_events) == 1
+    assert reads.count(second_events) == 2
+    dialog.get_by_role("button", name="Back to board").click()
+    expect(dialog).to_have_count(0)
+    expect(brownfield).to_have_attribute("aria-pressed", "true")
+    expect(checkbox(first)).to_be_checked()
+
+    compare.click()
+    cell("Escape-hatch rejections", first).get_by_role("button").click()
+    latest = store.list_events(first)[-1].event_seq
+    expect(page.get_by_role("searchbox", name="Search run events")).to_have_value(f"#{latest}")
+
+    page.get_by_role("button", name="Back to Oracle Board").click()
+    board.get_by_role("button", name="Compare runs", exact=True).click()
+    delivery = "run-delivery-acceptance"
+    checkbox(delivery).check()
+    checkbox(extras[2]).check()
+    compare.click()
+    counts = page.request.get(f"{url}/api/runs/{delivery}").json()
+    counts = counts["projection"]["delivery_acceptance"]["counts"]
+    passed = counts["passed"]
+    expect(cell("Delivery criteria passed", delivery)).to_contain_text(f"{passed} / 3")
+    if counts["unverified"]:
+        note = f"{counts['unverified']} unverified"
+        expect(cell("Delivery criteria passed", delivery)).to_contain_text(note)
+    expect(cell("Elapsed time", extras[2])).to_contain_text("At snapshot")
+    assert not writes
+
+
 def test_architecture_graph_opens_bound_module_interface_and_task_evidence(workbench, browser):
     store, _, url = workbench
     run_id, design = _save_architecture_graph_fixture(store)
