@@ -209,6 +209,36 @@ def test_failure_review_groups_retries_and_requires_task_acceptance(workbench, b
     expect(page.get_by_role("region", name="Selected event")).to_contain_text("task.accepted")
 
 
+def test_milestone_overview_exposes_campus_evidence_by_category(workbench, browser):
+    _, run_id, url = workbench
+    page = browser.new_page()
+    page.goto(f"{url}/?run={run_id}&lang=zh")
+    page.get_by_role("button", name="故障复盘").click()
+    dialog = page.get_by_role("dialog", name="故障复盘")
+    overview = dialog.get_by_role("region", name="关键节点总览")
+    expect = playwright.expect
+    expect(dialog.get_by_role("slider")).to_have_count(0)
+    expect(overview.get_by_role("button", name="审批 2")).to_have_attribute("aria-pressed", "true")
+    expect(overview.get_by_role("listitem")).to_have_count(2)
+    expect(overview).to_contain_text("需求规格已批准")
+    for label in ("人工干预", "重试"):
+        overview.get_by_role("button", name=f"{label} 0").press("Enter")
+        expect(overview).to_contain_text(f"截至此处还没有{label}记录。")
+    overview.get_by_role("button", name="审查与验收 4").click()
+    lane = overview.get_by_role("button", name=re.compile(r"#12.*泳道报告通过.*T03-R1.*Momus"))
+    lane.press("Enter")
+    selected = dialog.get_by_role("region", name="当前事件")
+    expect(selected.get_by_role("heading")).to_be_focused()
+    expect(selected).to_contain_text("agent.swimlane")
+    expect(dialog.get_by_role("article", name="T03-R1")).to_contain_text("尚无验收结果")
+    overview.get_by_role("button", name="审批 2").click()
+    overview.get_by_role("button", name=re.compile(r"#5.*任务计划已批准")).click()
+    expect(selected.get_by_role("heading")).to_have_text("任务计划已批准 #5")
+    expect(overview.get_by_role("button", name="故障 0")).to_be_visible()
+    expect(overview.get_by_role("button", name="审查与验收 0")).to_be_visible()
+    expect(dialog.get_by_role("article", name="T03-R1")).to_have_count(0)
+
+
 def test_milestone_navigation_skips_routine_events_and_freezes_results(workbench, browser):
     store, run_id, url = workbench
 
@@ -231,7 +261,20 @@ def test_milestone_navigation_skips_routine_events_and_freezes_results(workbench
     page.goto(f"{url}/?run={run_id}&lang=en")
     page.get_by_role("button", name="Failure review").click()
     dialog = page.get_by_role("dialog", name="Failure review")
-    dialog.get_by_role("button", name="Inspect source events").click()
+    overview = dialog.get_by_role("region", name="Milestone overview")
+    overview.get_by_role("button", name="Human intervention 1").click()
+    playwright.expect(overview).to_contain_text("Human retry requested")
+    playwright.expect(overview).not_to_contain_text("not for display")
+    overview.get_by_role("button", name="Retry 1").click()
+    playwright.expect(overview).to_contain_text("Retry started")
+    overview.get_by_role("button", name="Review and acceptance 7").click()
+    playwright.expect(overview.get_by_role("listitem")).to_have_count(4)
+    playwright.expect(overview).to_contain_text("Task accepted")
+    overview.get_by_role("button", name="Older records").click()
+    playwright.expect(overview.get_by_role("listitem")).to_have_count(3)
+    overview.get_by_role("button", name="Newer records").click()
+    overview.get_by_role("button", name="Approvals 3").click()
+    overview.get_by_role("button", name=re.compile(r"Final acceptance approved")).press("Enter")
     prev = dialog.get_by_role("button", name="Previous milestone")
     nxt = dialog.get_by_role("button", name="Next milestone")
     selected = dialog.get_by_role("region", name="Selected event")
@@ -241,6 +284,7 @@ def test_milestone_navigation_skips_routine_events_and_freezes_results(workbench
     expect(selected).to_contain_text("Final acceptance approved")
     append("task.failed", task_id="FUTURE-ONLY")
     expect(dialog).to_contain_text("1 new live events")
+    expect(overview.get_by_role("button", name="Failures 1")).to_be_visible()
     expect(nxt).to_be_disabled()
     cursor.press("Shift+ArrowLeft")
     expect(cursor).to_have_value(str(rechecked))
@@ -258,6 +302,7 @@ def test_milestone_navigation_skips_routine_events_and_freezes_results(workbench
     prev.press("Enter")
     expect(cursor).to_have_value(str(request))
     expect(selected).to_contain_text("Human retry requested")
+    expect(overview.get_by_role("button", name="Retry 0")).to_be_visible()
     expect(card).not_to_contain_text("New execution lease acquired")
     cursor.press("ArrowRight")
     expect(cursor).to_have_value(str(request + 1))

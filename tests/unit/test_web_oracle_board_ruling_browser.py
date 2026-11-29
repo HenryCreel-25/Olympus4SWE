@@ -772,7 +772,9 @@ def test_clarify_panel_hides_after_spec_approval_even_with_unanswered_non_blocki
     page.close()
 
 
-def test_pstack_craft_paused_clarify_form_visible_and_submits_in_browser(board_server, browser):
+def test_pstack_craft_paused_clarify_form_visible_and_submits_in_browser(
+    board_server, browser, monkeypatch
+):
     """Non-GoalSpec pstack_craft paused for clarification renders and submits the clarify form."""
     store, _, url = board_server
 
@@ -799,6 +801,16 @@ def test_pstack_craft_paused_clarify_form_visible_and_submits_in_browser(board_s
     drawer_run_id = _seed_paused_craft("run-pstack-craft-drawer", "Pstack Craft Drawer Clarify")
     cockpit_run_id = _seed_paused_craft("run-pstack-craft-cockpit", "Pstack Craft Cockpit Clarify")
 
+    resumed = []
+
+    def advance_fixture(supervisor, run_id, *, sync=False):
+        # Exercise the command and projection with deterministic worker timing.
+        resumed.append(run_id)
+        if run_id == drawer_run_id:
+            supervisor.store.set_run_status(run_id, RunStatus.FAILED)
+        return {"run_id": run_id}
+
+    monkeypatch.setattr(RunSupervisor, "resume_run", advance_fixture)
     page = browser.new_page(viewport={"width": 1440, "height": 900})
     expect = playwright.expect
 
@@ -810,8 +822,12 @@ def test_pstack_craft_paused_clarify_form_visible_and_submits_in_browser(board_s
     expect(drawer.locator("#clarify-panel")).to_be_visible()
     expect(drawer.locator("#btn-clarify-submit")).to_be_visible()
     drawer.locator("#clarify-note-input").fill("Drawer note: integers only")
-    drawer.locator("#btn-clarify-submit").click()
+    with page.expect_response(f"{url}/api/runs/{drawer_run_id}/command") as drawer_command:
+        drawer.locator("#btn-clarify-submit").click()
+    assert drawer_command.value.status == 200
+    expect(page.locator(f".oracle-card[data-run-id='{drawer_run_id}']")).to_contain_text("Failed")
     expect(drawer.locator("#clarify-notes")).to_contain_text("Drawer note: integers only")
+    expect(page.get_by_text("Clarification answers recorded", exact=True)).to_be_visible()
 
     drawer_events = [
         ev
@@ -825,8 +841,11 @@ def test_pstack_craft_paused_clarify_form_visible_and_submits_in_browser(board_s
     page.goto(f"{url}/?run={cockpit_run_id}#topology")
     expect(page.locator("#clarify-panel")).to_be_visible()
     page.locator("#clarify-note-input").fill("Support integers only")
-    page.locator("#btn-clarify-submit").click()
+    with page.expect_response(f"{url}/api/runs/{cockpit_run_id}/command") as cockpit_command:
+        page.locator("#btn-clarify-submit").click()
+    assert cockpit_command.value.status == 200
     expect(page.locator("#clarify-notes")).to_contain_text("Support integers only")
+    assert resumed == [drawer_run_id, cockpit_run_id]
 
     cockpit_events = [
         ev

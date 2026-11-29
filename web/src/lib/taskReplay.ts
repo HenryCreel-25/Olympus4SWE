@@ -61,7 +61,7 @@ export function indexReplay(runId: string, horizon: number, history: RunEvent[])
     if ((index + 1) % CHECKPOINT_INTERVAL === 0) checkpoints.push(new Map(tasks));
   });
   return {
-    events, incidentsAt: indexIncidents(events), milestonesAt: indexMilestones(events),
+    events, incidentsAt: indexIncidents(events), ...indexMilestones(events),
     tasksAt(cursor: number) {
       const block = Math.floor(cursor / CHECKPOINT_INTERVAL);
       const current = new Map(checkpoints[block]);

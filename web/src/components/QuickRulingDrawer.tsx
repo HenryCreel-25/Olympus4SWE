@@ -178,12 +178,15 @@ export function QuickRulingDrawer({
       setBusy(false);
     }
     await workbench.refreshRuns().catch(() => undefined);
+    const clarificationNeedsReview =
+      body.action === "clarify" &&
+      (!current.spec || pendingAmbiguities(result.projection).length > 0);
     if (
       activeRunIdRef.current === targetRunId &&
       workbench.state.quickDrawerRunId === targetRunId &&
       !result.projection.pending_resynthesis &&
       !result.projection.resynthesis_error &&
-      !(body.action === "clarify" && pendingAmbiguities(result.projection).length > 0)
+      !clarificationNeedsReview
     ) {
       workbench.closeQuickDrawer();
     }
@@ -205,7 +208,9 @@ export function QuickRulingDrawer({
     setClarifyGen((value) => value + 1);
     await sendDrawerCommand(
       { action: "clarify", answers, clarification_note: note },
-      remaining.length
+      !current.spec
+        ? t("已记录澄清回答")
+        : remaining.length
         ? t("已保存澄清进度，仍可继续回答剩余阻断项")
         : t("已提交澄清并生成新的 GoalSpec 版本"),
     );

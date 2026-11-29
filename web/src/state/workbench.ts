@@ -1473,7 +1473,9 @@ export class Workbench {
     this.state.clarifyGeneration += 1;
     await this.sendCommand(
       { action: "clarify", answers, clarification_note: note },
-      remaining.length
+      !projection.spec
+        ? tr("已记录澄清回答")
+        : remaining.length
         ? tr("已保存澄清进度，仍可继续回答剩余阻断项")
         : tr("已提交澄清并生成新的 GoalSpec 版本"),
     );

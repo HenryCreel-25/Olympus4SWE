@@ -1,6 +1,16 @@
 /** Copy for the topology surface. Chinese keys map to EN; English keys map to ZH. */
 export const EN: Record<string, string> = {
   "故障复盘": "Failure review",
+  "关键节点总览": "Milestone overview",
+  "节点类别": "Milestone categories",
+  "审批": "Approvals",
+  "故障": "Failures",
+  "人工干预": "Human intervention",
+  "审查与验收": "Review and acceptance",
+  "泳道报告通过": "Lane reported a pass",
+  "截至此处还没有{category}记录。": "No records by this point in {category}.",
+  "较早记录": "Older records",
+  "较新记录": "Newer records",
   "关键节点跳转": "Milestone navigation",
   "上一个关键节点": "Previous milestone",
   "下一个关键节点": "Next milestone",

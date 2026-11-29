@@ -19,6 +19,11 @@
 .replay-controls input { inline-size: 100%; accent-color: var(--accent); margin-block: var(--space-3); }
 .replay-milestones { margin-block-end: var(--space-2); }
 .replay-milestones small { color: var(--text-muted); }
+.milestone-overview { border-block-start: 1px solid var(--rule); padding-block: var(--space-2) var(--space-3); }
+.milestone-categories .btn[aria-pressed="true"] { border-color: var(--accent); background: var(--surface-sunk); }
+.milestone-categories span, .milestone-overview small, .milestone-overview p { color: var(--text-muted); }
+.milestone-overview ul { display: grid; gap: var(--space-1); list-style: none; margin: var(--space-2) 0 0; padding: 0; }
+.milestone-overview li .btn { text-align: start; white-space: normal; }
 .replay-summary { justify-content: space-between; padding-block-end: var(--space-2); }
 .incident-card { border-block-start: 1px solid var(--rule); padding-block: var(--space-4); }
 .incident-card header strong { font-family: var(--face-mono); }

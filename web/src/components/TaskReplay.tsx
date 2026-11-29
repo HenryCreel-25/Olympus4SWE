@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { fetchRunEvents } from "../api/client";
 import { AttemptEvidence } from "./AttemptEvidence";
+import { ReplayMilestoneOverview } from "./ReplayMilestoneOverview";
 import { useT } from "../i18n";
 import { statusMeta } from "../lib/labels";
 import { publicId } from "../lib/evidenceId";
@@ -33,6 +34,8 @@ function ReplayDialog({ runId, horizon, liveSeq, onExit }: {
   const t = useT();
   const dialog = useRef<HTMLDialogElement>(null);
   const sourceToggle = useRef<HTMLButtonElement>(null);
+  const eventHeading = useRef<HTMLHeadingElement>(null);
+  const focusSelected = useRef(false);
   const [index, setIndex] = useState<ReturnType<typeof indexReplay> | null>(null);
   const [cursor, setCursor] = useState(0);
   const [raw, setRaw] = useState(false);
@@ -54,12 +57,23 @@ function ReplayDialog({ runId, horizon, liveSeq, onExit }: {
   }, [runId, horizon, request]);
   const tasks = useMemo(() => index?.tasksAt(cursor) ?? [], [index, cursor]);
   const through = raw ? cursor : horizon;
+  const groups = useMemo(() => index?.categoriesAt(through), [index, through]);
   const incidents = useMemo(() => index?.incidentsAt(through) ?? [], [index, through]);
-  function openSource(seq: number) {
+  function openSource(seq: number, focusEvent = false) {
+    focusSelected.current = focusEvent;
     setCursor(seq);
     setRaw(true);
-    sourceToggle.current?.focus();
+    if (focusEvent && raw && cursor === seq) {
+      eventHeading.current?.focus();
+      focusSelected.current = false;
+    } else if (!focusEvent) sourceToggle.current?.focus();
   }
+  useEffect(() => {
+    if (raw && focusSelected.current) {
+      eventHeading.current?.focus();
+      focusSelected.current = false;
+    }
+  }, [raw, cursor]);
   const event = index?.events[cursor - 1];
   const milestones = raw ? index?.milestonesAt(cursor) : undefined;
   const currentStop = milestones?.current;
@@ -95,6 +109,7 @@ function ReplayDialog({ runId, horizon, liveSeq, onExit }: {
             <small>{t("截至事件 {n}", { n: through })}</small>
             {liveSeq > horizon && <span className="badge" data-variant="live">{t("实时新增 {n} 条", { n: liveSeq - horizon })}</span>}
           </div>
+          {groups && <ReplayMilestoneOverview groups={groups} onEvent={seq => openSource(seq, true)} />}
           {!incidents.length && <p>{t("这段历史中没有记录到任务故障。")}</p>}
           {incidents.map(item => <article key={item.id} className="incident-card" aria-label={item.id}>
             <header className="replay-row"><strong>{item.id}</strong>
@@ -146,7 +161,7 @@ function ReplayDialog({ runId, horizon, liveSeq, onExit }: {
             </div>
           </section>
           <section className="replay-event" aria-label={t("当前事件")}>
-            {event ? <><h3 aria-live="polite">{t(currentStop?.label ?? "当前事件")} <code>#{event.event_seq}</code></h3>
+            {event ? <><h3 ref={eventHeading} tabIndex={-1} aria-live="polite">{t(currentStop?.label ?? "当前事件")} <code>#{event.event_seq}</code></h3>
               <code>{event.event_type}</code>
               <p>{event.stage} · {event.actor}{event.created_at && <> · <time dateTime={event.created_at}>{event.created_at}</time></>}</p>
               {currentStop?.target ? <code>{currentStop.target}</code>
