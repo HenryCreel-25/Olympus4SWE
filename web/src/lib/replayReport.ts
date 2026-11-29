@@ -1,0 +1,95 @@
+import type { useT } from "../i18n";
+import { publicId } from "./evidenceId";
+import type { MilestoneCategory } from "./replayMilestones";
+import type { indexReplay } from "./taskReplay";
+
+type Translate = ReturnType<typeof useT>;
+type ReplayIndex = ReturnType<typeof indexReplay>;
+const categoryIds = {
+  "审批": "approval", "故障": "failure", "人工干预": "human_intervention",
+  "重试": "retry", "审查与验收": "review_and_acceptance",
+} as const satisfies Record<MilestoneCategory, string>;
+
+function reportNote(note: { seq: number; label: string; actor?: string }, t: Translate) {
+  return { event_seq: note.seq, label: t(note.label), actor: publicId(note.actor) ? note.actor : undefined };
+}
+
+export function buildReplayReport(runId: string, cursor: number, index: ReplayIndex, t: Translate) {
+  const milestones = index.categoriesAt(cursor).flatMap(group => group.recent(0, group.count).map(stop => ({
+    ...reportNote(stop, t),
+    category: categoryIds[group.category],
+    event_type: index.events[stop.seq - 1].event_type,
+    target: stop.target,
+  }))).sort((a, b) => a.event_seq - b.event_seq);
+  const incidents = index.incidentsAt(cursor).map(item => ({
+    task_id: publicId(item.id) ? item.id : undefined,
+    attempt: item.attempt,
+    failure: reportNote(item.failure, t),
+    summary: item.reason,
+    outcome: item.result?.label === "任务已验收" ? "accepted"
+      : item.result ? "accepted_with_risk" : "unknown",
+    outcome_label: t(item.result?.label ?? "尚无验收结果"),
+    intervention: item.intervention && reportNote(item.intervention, t),
+    retry: item.restart && reportNote(item.restart, t),
+    resolution: item.result && reportNote(item.result, t),
+  }));
+  return {
+    schema_version: 1,
+    run_id: publicId(runId) ? runId : null,
+    selected_event_seq: cursor,
+    covered_range: cursor ? { first_event_seq: 1, last_event_seq: cursor } : null,
+    milestones,
+    incidents,
+  };
+}
+
+type ReplayReport = ReturnType<typeof buildReplayReport>;
+
+function markdownText(value: string) {
+  return value.replace(/[&<>]/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[char]!)
+    .replace(/[\\`*_[\]{}()~|]/g, "\\$&");
+}
+
+function markdownNote(note: ReturnType<typeof reportNote>) {
+  return `#${note.event_seq} ${markdownText(note.label)}${note.actor ? ` · \`${note.actor}\`` : ""}`;
+}
+
+function reportMarkdown(report: ReplayReport, t: Translate): string {
+  const range = report.covered_range;
+  const lines = [
+    `# ${t("故障复盘报告")}`, "",
+    `- ${t("运行编号")} ${report.run_id ? `\`${report.run_id}\`` : t("未显示")}`,
+    `- ${t("事件序号")} #${report.selected_event_seq}`,
+    `- ${t("覆盖范围")} ${range ? `#${range.first_event_seq}–#${range.last_event_seq}` : t("尚无事件记录")}`,
+    "", `## ${t("关键节点总览")}`, "",
+  ];
+  if (!report.milestones.length) lines.push(t("这段历史中没有关键节点。"));
+  for (const stop of report.milestones) {
+    lines.push(`- ${markdownNote(stop)}${stop.target ? ` · \`${stop.target}\`` : ""}`);
+  }
+  lines.push("", `## ${t("故障任务")}`, "");
+  if (!report.incidents.length) lines.push(t("这段历史中没有记录到任务故障。"));
+  for (const item of report.incidents) {
+    const task = item.task_id ? `\`${item.task_id}\`` : t("任务标识未显示");
+    const attempt = item.attempt ? ` · ${t("第 {n} 次尝试", { n: item.attempt })}` : "";
+    const summary = item.summary ? ` · ${markdownText(item.summary)}` : "";
+    lines.push(`- ${task}${attempt} · ${markdownNote(item.failure)}${summary}`);
+    for (const note of [item.intervention, item.retry]) if (note) lines.push(`  - ${markdownNote(note)}`);
+    lines.push(`  - ${item.resolution ? markdownNote(item.resolution) : markdownText(item.outcome_label)}`);
+  }
+  return lines.join("\n") + "\n";
+}
+
+export function downloadReplayReport(report: ReplayReport, format: "md" | "json", t: Translate) {
+  const isJson = format === "json";
+  const content = isJson ? JSON.stringify(report, null, 2) + "\n" : reportMarkdown(report, t);
+  const mime = isJson ? "application/json" : "text/markdown";
+  const url = URL.createObjectURL(new Blob([content], { type: `${mime};charset=utf-8` }));
+  const download = document.createElement("a");
+  download.href = url;
+  download.download = `replay-${report.run_id ?? "run"}-${report.selected_event_seq}.${format}`;
+  document.body.append(download);
+  download.click();
+  download.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}

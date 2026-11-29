@@ -1,6 +1,7 @@
 """Run with uv run --with playwright pytest tests/unit/test_web_run_progress_browser.py."""
 
 import importlib
+import json
 import os
 import re
 import sqlite3
@@ -237,6 +238,108 @@ def test_milestone_overview_exposes_campus_evidence_by_category(workbench, brows
     expect(overview.get_by_role("button", name="故障 0")).to_be_visible()
     expect(overview.get_by_role("button", name="审查与验收 0")).to_be_visible()
     expect(dialog.get_by_role("article", name="T03-R1")).to_have_count(0)
+
+
+def test_replay_downloads_share_cursor_bounded_evidence_and_omit_private_fields(workbench, browser):
+    store, run_id, url = workbench
+    fake_key = "sk-fixture-000000012345"
+    raw = "PRIVATE_REQUEST_COMMAND_DIFF"
+    markdown_like = "[example](contact me) *bold*"
+
+    def append(kind, *, actor="tester", **payload):
+        return store.append_event(
+            run_id=run_id, stage="verify", actor=actor, event_type=kind, payload=payload,
+        ).event_seq
+
+    request = append("task.retried_by_human", task_id="T03-R1", hint=fake_key, env={"KEY": raw})
+    lease = append("task.leased", task_id="T03-R1", attempt=3)
+    review = append("review.verdict_recorded", task_id="T03-R1", passed=True, raw_request=raw)
+    accepted = append("task.accepted", task_id="T03-R1", status="accepted", attempt=3)
+    append("agent.swimlane", task_id=fake_key, actor=fake_key, status="blocked", attempts=1,
+           summary=f"API key {fake_key}", command=raw, logs=raw, diff_patch=raw)
+    end = append("agent.swimlane", task_id="markup", status="blocked", summary=markdown_like)
+    page = browser.new_page(accept_downloads=True)
+    writes = []
+    page.on("request", lambda req: writes.append(req.method)
+            if req.url.startswith(f"{url}/api/") and req.method not in ("GET", "HEAD") else None)
+    page.goto(f"{url}/?run={run_id}&lang=en")
+    page.get_by_role("button", name="Failure review").click()
+    dialog = page.get_by_role("dialog", name="Failure review")
+    export = dialog.get_by_role("group", name="Export review")
+    overview = dialog.get_by_role("region", name="Milestone overview")
+    expect = playwright.expect
+
+    def download(name, extension, cursor):
+        with page.expect_download() as pending:
+            export.get_by_role("button", name=f"Download {name}").click()
+        file = pending.value
+        assert file.suggested_filename == f"replay-{run_id}-{cursor}.{extension}"
+        return file.path().read_text(encoding="utf-8")
+
+    def reports(cursor):
+        md = download("Markdown", "md", cursor)
+        json_text = download("JSON", "json", cursor)
+        for text in (md, json_text):
+            assert fake_key not in text
+            assert raw not in text
+            assert "FUTURE-ONLY" not in text
+        report = json.loads(json_text)
+        assert report["schema_version"] == 1
+        assert report["run_id"] == run_id
+        assert report["selected_event_seq"] == cursor
+        assert report["covered_range"] == (
+            {"first_event_seq": 1, "last_event_seq": cursor} if cursor else None
+        )
+        for stop in report["milestones"]:
+            assert stop["event_seq"] <= cursor
+            assert f"#{stop['event_seq']} {stop['label']}" in md
+        return md, report
+
+    expect(export).to_be_visible()
+    append("task.accepted", task_id="FUTURE-ONLY", status="accepted")
+    expect(dialog).to_contain_text("1 new live events")
+    full_md, full = reports(end)
+    by_seq = {stop["event_seq"]: stop for stop in full["milestones"]}
+    assert [by_seq[seq]["category"] for seq in (request, lease, review, accepted)] == [
+        "human_intervention", "retry", "review_and_acceptance", "review_and_acceptance",
+    ]
+    assert [by_seq[seq]["event_type"] for seq in (request, lease, review, accepted)] == [
+        "task.retried_by_human", "task.leased", "review.verdict_recorded", "task.accepted",
+    ]
+    assert len(full["milestones"]) > 4
+    item = next(item for item in full["incidents"] if item.get("task_id") == "T03-R1")
+    assert item["intervention"]["event_seq"] == request
+    assert item["retry"]["event_seq"] == lease
+    assert item["resolution"]["event_seq"] == accepted
+    assert item["outcome"] == "accepted"
+    assert markdown_like in [item.get("summary") for item in full["incidents"]]
+    assert r"\[example\]\(contact me\) \*bold\*" in full_md
+
+    overview.get_by_role("button", name=re.compile(r"#5.*Task plan approved")).click()
+    _, plan = reports(5)
+    assert [stop["event_seq"] for stop in plan["milestones"]] == [3, 5]
+    assert plan["incidents"] == []
+
+    dialog.get_by_role("button", name="Next milestone").click()
+    dialog.get_by_role("button", name="Next milestone").click()
+    dialog.get_by_role("button", name="Next milestone").click()
+    fault_md, fault = reports(9)
+    assert fault["incidents"] == [{
+        "task_id": "T03-R1",
+        "attempt": 2,
+        "failure": {"event_seq": 9, "label": "Task execution blocked", "actor": "Hephaestus-1"},
+        "summary": "同一候补者被递补 2 次",
+        "outcome": "unknown",
+        "outcome_label": "No acceptance recorded",
+    }]
+    assert "同一候补者被递补 2 次" in fault_md
+    assert "No acceptance recorded" in fault_md
+
+    dialog.get_by_role("slider").press("Home")
+    empty_md, empty = reports(0)
+    assert empty["milestones"] == empty["incidents"] == []
+    assert "No event yet" in empty_md
+    assert not writes
 
 
 def test_milestone_navigation_skips_routine_events_and_freezes_results(workbench, browser):

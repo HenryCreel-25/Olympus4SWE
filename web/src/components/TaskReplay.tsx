@@ -6,6 +6,7 @@ import { ReplayMilestoneOverview } from "./ReplayMilestoneOverview";
 import { useT } from "../i18n";
 import { statusMeta } from "../lib/labels";
 import { publicId } from "../lib/evidenceId";
+import { buildReplayReport, downloadReplayReport } from "../lib/replayReport";
 import { indexReplay } from "../lib/taskReplay";
 import type { Workbench } from "../state/workbench";
 import "../styles/replay.css";
@@ -108,6 +109,12 @@ function ReplayDialog({ runId, horizon, liveSeq, onExit }: {
             <strong>{t("涉及 {n} 个故障任务", { n: incidents.length })}</strong>
             <small>{t("截至事件 {n}", { n: through })}</small>
             {liveSeq > horizon && <span className="badge" data-variant="live">{t("实时新增 {n} 条", { n: liveSeq - horizon })}</span>}
+          </div>
+          <div className="replay-row replay-downloads" role="group" aria-label={t("导出复盘")}>
+            {(["md", "json"] as const).map(format => <button className="btn" key={format} type="button"
+              onClick={() => downloadReplayReport(buildReplayReport(runId, through, index, t), format, t)}>
+              {t(format === "md" ? "下载 Markdown" : "下载 JSON")}
+            </button>)}
           </div>
           {groups && <ReplayMilestoneOverview groups={groups} onEvent={seq => openSource(seq, true)} />}
           {!incidents.length && <p>{t("这段历史中没有记录到任务故障。")}</p>}

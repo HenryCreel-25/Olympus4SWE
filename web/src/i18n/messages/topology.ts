@@ -1,6 +1,15 @@
 /** Copy for the topology surface. Chinese keys map to EN; English keys map to ZH. */
 export const EN: Record<string, string> = {
   "故障复盘": "Failure review",
+  "导出复盘": "Export review",
+  "下载 Markdown": "Download Markdown",
+  "下载 JSON": "Download JSON",
+  "故障复盘报告": "Failure review report",
+  "运行编号": "Run ID",
+  "覆盖范围": "Covered event range",
+  "未显示": "Omitted",
+  "故障任务": "Tasks with recorded failures",
+  "任务标识未显示": "Task identifier omitted",
   "关键节点总览": "Milestone overview",
   "节点类别": "Milestone categories",
   "审批": "Approvals",

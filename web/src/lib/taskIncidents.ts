@@ -1,4 +1,5 @@
 import type { RunEvent } from "../api/types";
+import { publicEvidenceSummary } from "./evidenceId";
 
 type Note = { seq: number; actor: string; label: string };
 export type AttemptRef = { number: number; seq: number };
@@ -27,13 +28,6 @@ export function taskFailureLabel(event: RunEvent) {
       (event.event_type === "agent.swimlane" && (p.status === "blocked" || p.status === "failed"))) {
     return "任务执行受阻";
   }
-}
-
-function summaryText(value: unknown) {
-  if (typeof value !== "string" || !value.trim()) return;
-  // Only show short recorded summaries. Omit credential-shaped or multiline content.
-  if (/[\r\n]|bearer\s|api[_ -]?key|token\s*[:=]|password|secret|sk-[\w-]{8,}|gh[pousr]_/i.test(value)) return;
-  return value.trim().slice(0, 180);
 }
 
 /** Store a version only when a task's incident changes; scrubbing looks up that prefix. */
@@ -69,7 +63,7 @@ export function indexIncidents(events: RunEvent[]) {
       const previousFailure = attempt && incident?.attempt && incident.attempt < attempt
         ? { number: incident.attempt, seq: incident.failure.seq } : incident?.previousFailure;
       record(seq, { id, attempt, previousFailure, failure: { seq, actor, label: failure },
-        reason: kind === "agent.swimlane" ? summaryText(p.summary) : undefined });
+        reason: kind === "agent.swimlane" ? publicEvidenceSummary(p.summary) : undefined });
       continue;
     }
     if (!incident || incident.result || (incident.attempt !== undefined && attempt !== undefined && attempt < incident.attempt)) continue;

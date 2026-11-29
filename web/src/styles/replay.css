@@ -25,6 +25,7 @@
 .milestone-overview ul { display: grid; gap: var(--space-1); list-style: none; margin: var(--space-2) 0 0; padding: 0; }
 .milestone-overview li .btn { text-align: start; white-space: normal; }
 .replay-summary { justify-content: space-between; padding-block-end: var(--space-2); }
+.replay-downloads { padding-block-end: var(--space-3); }
 .incident-card { border-block-start: 1px solid var(--rule); padding-block: var(--space-4); }
 .incident-card header strong { font-family: var(--face-mono); }
 #run-replay .incident-card h3 { font-size: var(--text-xl); }
