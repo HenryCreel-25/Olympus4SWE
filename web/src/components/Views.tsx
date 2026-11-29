@@ -3,6 +3,7 @@ import { Fragment, type CSSProperties } from "react";
 import { useT } from "../i18n";
 import { formatDurationMs, localizeComposite, localizeEvidenceNote, statusMeta } from "../lib/labels";
 import type { Workbench, WorkbenchState } from "../state/workbench";
+import { ExecutionTimeline } from "./ExecutionTimeline";
 import { DesignSpecCard, GoalSpecCard } from "./spec";
 import { ModelUsagePanel } from "./ModelUsagePanel";
 import { Badge, Notice } from "./ui";
@@ -139,7 +140,9 @@ export function MatrixView({ workbench, state }: { workbench: Workbench; state: 
   );
 }
 
-export function WaterfallView({ state }: { state: WorkbenchState }) {
+export function WaterfallView({ state, workbench, onReplay }: {
+  state: WorkbenchState; workbench: Workbench; onReplay: (seq: number) => void;
+}) {
   const t = useT();
   const turns = state.projection?.waterfall_turns || [];
   const projection = state.projection;
@@ -158,7 +161,10 @@ export function WaterfallView({ state }: { state: WorkbenchState }) {
         <Badge id="waterfall-count">{t("{count} turns", { count: turns.length })}</Badge>
       </header>
       {state.view === "waterfall" && projection && projection.run_id === state.runId && (
-        <ModelUsagePanel key={projection.run_id} projection={projection} />
+        <Fragment key={projection.run_id}>
+          <ModelUsagePanel projection={projection} />
+          <ExecutionTimeline projection={projection} workbench={workbench} onReplay={onReplay} />
+        </Fragment>
       )}
       <div className="waterfall" id="waterfall-list">
         {!turns.length ? (

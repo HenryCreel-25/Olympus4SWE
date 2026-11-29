@@ -638,9 +638,20 @@ def test_stale_drawer_response_keeps_other_drawer_open_and_preserves_tabs_past_l
     expect(drawer).to_have_attribute("data-run-id", other_id)
     page.close()
 
-    p2 = browser.new_page(viewport={"width": 1440, "height": 900})
-    p2.goto(f"{url}/")
     keep_id = store.create_run(run_id="keep-older-tab", title="Older Open Tab")
+    p2 = browser.new_page(viewport={"width": 1440, "height": 900})
+
+    def load_board(navigate):
+        # Cold start needs both snapshots, including the workspace counts for the full board.
+        with (
+            p2.expect_response(f"{url}/api/runs?include_archived=true&limit=200") as runs,
+            p2.expect_response(f"{url}/api/workspaces") as workspaces,
+        ):
+            navigate()
+        assert runs.value.ok
+        assert workspaces.value.ok
+
+    load_board(lambda: p2.goto(f"{url}/"))
     p2.locator(f".oracle-card[data-run-id='{keep_id}'] .oracle-card-trigger").click()
     tab = p2.locator(f"#open-tabs [data-run-id='{keep_id}']")
     expect(tab).to_be_visible()
@@ -654,7 +665,7 @@ def test_stale_drawer_response_keeps_other_drawer_open_and_preserves_tabs_past_l
 
     for idx in range(52, 205):
         store.create_run(title=f"Newer run {idx}", run_id=f"newer-{idx}")
-    p2.reload()
+    load_board(p2.reload)
     expect(p2.locator(".oracle-card[data-run-id='newer-204']")).to_be_visible()
     expect(tab).to_be_visible()
     stored = p2.evaluate('JSON.parse(localStorage.getItem("olympus-open-tabs"))')

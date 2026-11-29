@@ -7,6 +7,7 @@ import re
 import sqlite3
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -93,6 +94,116 @@ def browser():
             yield launched
         finally:
             launched.close()
+
+
+def test_execution_timeline_counts_only_matched_overlapping_intervals(workbench, browser):
+    store, run_id, url = workbench
+    anchor = datetime(2026, 1, 1, tzinfo=UTC)
+    revision = store.get_run(run_id)["state_revision"]
+
+    def record(kind, us, **payload):
+        with sqlite3.connect(store.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            event = store.append_event_in_tx(
+                conn, run_id=run_id, stage="orchestrate", actor="chronos",
+                event_type=kind, payload=payload, state_revision=revision,
+            )
+            conn.execute(
+                "UPDATE events SET created_at = ? WHERE run_id = ? AND event_seq = ?",
+                ((anchor + timedelta(microseconds=us)).isoformat(), run_id, event.event_seq),
+            )
+        return event.event_seq
+
+    def lease(task, us, generation=1):
+        return record("task.leased", us, task_id=task, attempt=generation,
+                      lease_generation=generation)
+
+    def finish(task, us, generation=1):
+        return record("task.verifying", us, task_id=task, lease_generation=generation,
+                      status="verifying")
+
+    lease("T01", 0)
+    start = lease("T02", 1_000_000)
+    finish("T01", 3_000_000)
+    lease("T03", 3_000_000)  # Touches T01 exactly, so peak remains two.
+    end = finish("T02", 4_000_000)
+    finish("T03", 6_000_000)
+    lease("T05", 6_200_000, generation=2)
+    finish("T05", 6_300_000)  # Stale generation cannot close the second lease.
+    lease("T06", 6_500_000)
+    finish("T06", 6_500_000)
+    lease("sk-test-private-timeline", 6_600_000)
+    horizon = record("delivery.checks_completed", 7_000_000)
+
+    page = browser.new_page()
+    expect = playwright.expect
+    path = f"{url}/api/runs/{run_id}/events"
+    reads, writes = [], []
+
+    def capture(request):
+        if request.url.startswith(path):
+            reads.append(request.url)
+        if request.url.startswith(f"{url}/api/") and request.method != "GET":
+            writes.append(request.method)
+
+    page.on("request", capture)
+    page.goto(f"{url}/?run={run_id}&lang=en#waterfall")
+    timeline = page.get_by_role("region", name="Execution timeline")
+    expect(timeline).to_be_visible()
+    assert not reads
+    timeline.get_by_text("View parallel execution", exact=True).click()
+    peak = timeline.locator(".stat-cell").filter(has_text="Observed peak concurrency")
+    complete = timeline.locator(".stat-cell").filter(has_text="Confirmed execution intervals")
+    expect(peak).to_contain_text("2")
+    expect(complete).to_contain_text("3")
+    chart = timeline.get_by_role("region", name="Execution intervals")
+    expect(chart.locator("[data-kind=interval]")).to_have_count(3)
+    expect(chart.locator("[data-kind=point]")).to_have_count(2)
+    expect(chart.locator("[data-kind=open]")).to_have_count(1)
+    expect(chart).to_contain_text("Delivery checks completed")
+    expect(timeline).not_to_contain_text("sk-test-private-timeline")
+
+    baseline_width = chart.locator(".timeline-chart").evaluate("node => node.clientWidth")
+    timeline.get_by_role("button", name="Zoom in").click()
+    expect(timeline.get_by_text("2×")).to_be_visible()
+    assert chart.locator(".timeline-chart").evaluate("node => node.clientWidth") > baseline_width
+    timeline.get_by_role("button", name="Zoom out").click()
+
+    chart.get_by_role("button", name=re.compile(r"^T02 · Attempt 1")).press("Enter")
+    evidence = timeline.get_by_role("region", name="Timeline evidence")
+    start_button = evidence.get_by_role("button", name=f"Inspect event {start}", exact=True)
+    expect(start_button).to_be_visible()
+    evidence.get_by_role("button", name="Open task").click()
+    expect(page.locator("#dock-title")).to_contain_text("T02")
+    evidence.get_by_role("button", name=f"Inspect event {end}", exact=True).click()
+    replay = page.get_by_role("dialog", name="Failure review")
+    expect(replay.get_by_role("slider")).to_have_value(str(end))
+    expect(replay).to_contain_text(f"Overview through event #{horizon}")
+    replay.get_by_role("button", name="Back to live").click()
+
+    finish("T05", 8_000_000, generation=2)
+    expect(complete).to_contain_text("4")
+    expect(chart.locator("[data-kind=open]")).to_have_count(0)
+    assert f"{path}?after_seq={horizon}" in reads
+    assert not writes
+
+
+def test_execution_timeline_recovers_history_read_and_marks_legacy_empty(workbench, browser):
+    _, run_id, url = workbench
+    page = browser.new_page()
+    page.route(f"{url}/api/runs/{run_id}/events?after_seq=0",
+               lambda route: route.fulfill(status=503, json={}), times=1)
+    page.goto(f"{url}/?run={run_id}&lang=en#waterfall")
+    timeline = page.get_by_role("region", name="Execution timeline")
+    timeline.get_by_text("View parallel execution", exact=True).click()
+    expect = playwright.expect
+    alert = timeline.get_by_role("alert")
+    expect(alert).to_contain_text("Could not load the complete event history")
+    expect(timeline).not_to_contain_text("No task lease or delivery timestamps were recorded")
+    timeline.get_by_role("button", name="Retry").click()
+    expect(timeline).to_contain_text("No task lease or delivery timestamps were recorded")
+    expect(timeline.get_by_role("alert")).to_have_count(0)
+    expect(timeline.get_by_role("region", name="Execution intervals")).to_have_count(0)
 
 
 def test_event_browser_finds_historical_events_and_opens_task_and_replay(workbench, browser):

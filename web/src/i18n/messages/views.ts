@@ -4,6 +4,32 @@
  * Chinese keys map to EN; English keys map to ZH.
  */
 export const EN: Record<string, string> = {
+  "执行时间轴": "Execution timeline",
+  "查看并行执行记录": "View parallel execution",
+  "已确认执行区间": "Confirmed execution intervals",
+  "已观测峰值并行": "Observed peak concurrency",
+  "这次运行没有记录可定位的任务租约或交付时间点。":
+    "No task lease or delivery timestamps were recorded for this run.",
+  "并行数按有起止证据的任务执行区间计算。圆点表示只观测到时间点。":
+    "Concurrency counts task execution intervals with recorded start and end times. Dots mark individual timestamps.",
+  "时间轴缩放": "Timeline zoom",
+  "执行区间图": "Execution intervals",
+  "从首条证据起": "From first evidence",
+  "结束时间未记录": "End time unrecorded",
+  "时间点": "Timestamp",
+  "时间轴分页": "Timeline pages",
+  "时间轴证据": "Timeline evidence",
+  "领取执行租约": "Execution lease acquired",
+  "进入核验": "Verification started",
+  "任务受阻": "Task blocked",
+  "任务失败": "Task failed",
+  "预算暂停": "Paused for budget",
+  "任务取消": "Task cancelled",
+  "停止本次尝试": "Attempt interrupted",
+  "产品实机验证已记录": "Product verification recorded",
+  "交付修复执行结束": "Delivery repair execution ended",
+  "交付修复已应用": "Delivery repair applied",
+  "交付复验已记录": "Delivery recheck recorded",
   "事件浏览": "Event browser",
   "运行事件": "Run events",
   "已读取至事件 #{n}": "Loaded through event #{n}",
