@@ -5,21 +5,25 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import yaml
 from pydantic import Field
 
 from olympus.core.contracts import (
+    ChallengeItem,
+    CritiqueSeverity,
     DesignSpec,
     GoalSpec,
     InputMaturity,
     RunStatus,
     SpecStatus,
     StrictModel,
+    pending_blocking_challenge_ids,
+    unresolved_fact_challenge_ids,
 )
 from olympus.core.control import RunControl
-from olympus.core.dag import validate_design_spec, validate_plan
+from olympus.core.dag import validate_design_spec, validate_goal_spec, validate_plan
 from olympus.core.fingerprint import content_hash
 from olympus.core.store import RunStore
 from olympus.graph.engine import END, Graph, GraphPaused, Node
@@ -120,6 +124,28 @@ _SDLC_WATERFALL_NODE_TYPES: frozenset[str] = frozenset(
 )
 
 
+GateMode = Literal["require_human", "auto_if_clean", "auto"]
+
+
+class StageGatePolicy(StrictModel):
+    """Per-gate configurable HITL policy usable on both WorkflowDefinition and WorkflowRuntime."""
+
+    gate_spec: GateMode = "require_human"
+    gate_direction: GateMode = "require_human"
+    gate_design: GateMode = "require_human"
+    gate_plan: GateMode = "require_human"
+
+    def mode_for(self, gate: str) -> GateMode:
+        if gate in ("spec", "direction", "design", "plan"):
+            return cast(GateMode, getattr(self, f"gate_{gate}"))
+        return "require_human"
+
+    def __call__(
+        self, gate: str, artifact: Any, runtime: WorkflowRuntime | None, run_id: str
+    ) -> str:
+        return _decide_stage_gate(self.mode_for(gate), gate, artifact, runtime, run_id)
+
+
 class WorkflowDefinition(StrictModel):
     name: str = Field(min_length=1)
     description: str = ""
@@ -133,6 +159,7 @@ class WorkflowDefinition(StrictModel):
     edges: list[WorkflowEdgeDef] = Field(default_factory=list)
     routers: list[WorkflowRouterDef] = Field(default_factory=list)
     gates: dict[str, bool] = Field(default_factory=dict)
+    gate_policy: StageGatePolicy | None = Field(default=None, exclude_if=_is_none)
 
     def _hash_payload(self) -> dict[str, Any]:
         """Executable graph structure payload excluding descriptive manifest metadata."""
@@ -178,7 +205,7 @@ class WorkflowRuntime:
     apply_to_workspace: bool = False
     topology: str = "modular_product"
     extra: dict[str, Any] = field(default_factory=dict)
-    gate_policy: GateDecider | None = None
+    gate_policy: GateDecider | StageGatePolicy | None = None
     sandbox_root: Path | None = None
     execution_drivers: ExecutionDriversConfig = field(
         default_factory=ExecutionDriversConfig.resolve
@@ -211,6 +238,7 @@ def _align_stage(runtime: WorkflowRuntime) -> AlignStage:
         trace_dir=runtime.artifacts_root,
         execution_drivers=runtime.execution_drivers,
         driver_registry=runtime.driver_registry,
+        model_provider=runtime.model_provider,
     )
 
 
@@ -303,11 +331,13 @@ def _node_align(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str, A
         if isinstance(raw_rev_seq, int) and not isinstance(raw_rev_seq, bool)
         else None
     )
+    deliberate = bool(params.get("deliberation", False))
     spec = stage.propose_spec(
         run_id=run_id,
         raw_goal=str(state.get("raw_input", "")),
         constraints=list(state.get("constraints") or []),
-        enable_critique=False,
+        enable_critique=bool(params.get("critique", False)) or deliberate,
+        deliberate=deliberate,
         max_steps=runtime.max_steps,
         strict_canonical=bool(params.get("strict_canonical", True)),
         workspace_mode=state.get("workspace_mode"),
@@ -325,12 +355,12 @@ def _node_align(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str, A
 
 
 def _node_critique(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
-    del params
     runtime = _runtime(state)
     run_id = _run_id(state)
-    if not runtime.enable_critique:
+    deliberate = bool(params.get("deliberation", False))
+    if not (runtime.enable_critique or bool(params.get("enabled", False)) or deliberate):
         return {"route": "ready"}
-    spec = _align_stage(runtime).critique_spec(run_id=run_id)
+    spec = _align_stage(runtime).critique_spec(run_id=run_id, aggregate=deliberate)
     return {
         "spec": spec.model_dump(mode="json"),
         "route": "blocked" if spec.unresolved_blockers() else "ready",
@@ -474,8 +504,7 @@ def _node_human_gate(state: dict[str, Any], params: Mapping[str, Any]) -> dict[s
     runtime = _runtime(state)
     run_id = _run_id(state)
     gate = str(params.get("gate", "spec"))
-    enabled = bool(params.get("enabled", True))
-    auto = _gate_auto(runtime) or not enabled
+    auto = _gate_auto(runtime) or not bool(params.get("enabled", True))
     snap = runtime.store.get_run(run_id)
 
     gate_spec = GATE_SPECS.get(gate)
@@ -489,40 +518,28 @@ def _node_human_gate(state: dict[str, Any], params: Mapping[str, Any]) -> dict[s
         raise GraphPaused(pause_node, f"Run has no {gate_spec['label']} to approve")
 
     approved = is_artifact_approved(runtime.store, run_id, gate, snap)
-    policy = runtime.gate_policy
-    if not approved and auto:
-        _auto_approve_gate(
-            runtime,
-            gate,
-            run_id,
-            artifact,
-            expected_revision=int(snap["state_revision"]),
-        )
-        approved = True
-    elif not approved and policy is not None:
+    policy = runtime.gate_policy or params.get("_stage_policy")
+    if not approved and not auto and policy is not None:
         decision = policy(gate, artifact, runtime, run_id)
-        if decision == "auto_approve":
-            _auto_approve_gate(
-                runtime,
-                gate,
-                run_id,
-                artifact,
-                expected_revision=int(snap["state_revision"]),
-            )
-            approved = True
-        elif decision == "block":
+        if decision == "block":
             raise GraphPaused(
                 pause_node,
                 f"{gate_spec['label']} failed deterministic validation",
                 {"route": "blocked", "pause_kind": "blocked"},
             )
-        else:
-            pause_kind = "clarify" if gate == "spec" and _has_blockers(artifact) else "approval"
+        if decision != "auto_approve":
+            kind = "clarify" if gate == "spec" and _has_blockers(artifact) else "approval"
             raise GraphPaused(
                 pause_node,
                 f"{gate_spec['label']} is awaiting human approval",
-                {"route": "awaiting", "pause_kind": pause_kind},
+                {"route": "awaiting", "pause_kind": kind},
             )
+        auto = True
+    if not approved and auto:
+        _auto_approve_gate(
+            runtime, gate, run_id, artifact, expected_revision=int(snap["state_revision"])
+        )
+        approved = True
     if not approved:
         target_id = getattr(artifact, gate_spec["id_attr"])
         raise GraphPaused(
@@ -535,9 +552,66 @@ def _node_human_gate(state: dict[str, Any], params: Mapping[str, Any]) -> dict[s
 
 def _has_blockers(artifact: Any) -> bool:
     resolver = getattr(artifact, "unresolved_blockers", None)
-    if callable(resolver):
-        return bool(resolver())
-    return False
+    return bool(resolver()) if callable(resolver) else False
+
+
+def _has_open_concerns(artifact: Any) -> bool:
+    if bool(getattr(artifact, "has_open_items", False)):
+        return True
+    if isinstance(artifact, GoalSpec) and (
+        any(not a.answer for a in artifact.open_ambiguities)
+        or any(
+            n.severity == CritiqueSeverity.WARNING and not n.resolved
+            for n in artifact.minority_notes
+        )
+    ):
+        return True
+    ch = getattr(artifact, "challenges", None)
+    return isinstance(ch, list) and any(
+        isinstance(c, ChallengeItem) and c.disposition is None and not c.resolved for c in ch
+    )
+
+
+def _gate_violations(
+    gate: str, artifact: Any, runtime: WorkflowRuntime | None, run_id: str
+) -> list[str]:
+    if gate == "spec" and isinstance(artifact, GoalSpec):
+        strict_ears = artifact.deliverable_kind is not None or bool(artifact.observable_surfaces)
+        clean = artifact.model_copy(update={"open_ambiguities": [], "minority_notes": []})
+        return validate_goal_spec(clean, strict_ears=strict_ears)
+    if gate == "design" and isinstance(artifact, DesignSpec):
+        spec = runtime.store.get_run(run_id).get("spec") if runtime is not None else None
+        return validate_design_spec(artifact, spec, strict_v2=True)
+    if gate == "plan" and runtime is not None:
+        snap = runtime.store.get_run(run_id)
+        return validate_plan(
+            artifact,
+            snap.get("spec"),
+            design=snap.get("design"),
+            workspace_root=runtime.workspace_root,
+            topology=runtime.topology,
+        )
+    return []
+
+
+def _decide_stage_gate(
+    mode: str, gate: str, artifact: Any, runtime: WorkflowRuntime | None, run_id: str
+) -> str:
+    ch = getattr(artifact, "challenges", None)
+    has_dissent = bool(getattr(artifact, "unresolved_blocking_ids", None)) or (
+        isinstance(ch, list)
+        and all(isinstance(c, ChallengeItem) for c in ch)
+        and bool(pending_blocking_challenge_ids(ch) or unresolved_fact_challenge_ids(ch))
+    )
+    if (
+        _gate_violations(gate, artifact, runtime, run_id)
+        or _has_blockers(artifact)
+        or has_dissent
+        or mode == "require_human"
+        or (mode == "auto_if_clean" and _has_open_concerns(artifact))
+    ):
+        return "await_human"
+    return "auto_approve"
 
 
 def _node_execute(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
@@ -906,6 +980,8 @@ def build_graph(definition: WorkflowDefinition, *, runtime: WorkflowRuntime | No
             gate_name = str(params.get("gate", "spec"))
             params.setdefault("enabled", gate_flags.get(f"approve_{gate_name}", True))
             params.setdefault("_node_name", node_def.name)
+            if definition.gate_policy is not None:
+                params.setdefault("_stage_policy", definition.gate_policy)
         elif node_def.type in (
             "explore_reproduce",
             "architect_sketch",
@@ -1016,6 +1092,8 @@ def workflow_status_seed(definition: WorkflowDefinition) -> dict[str, str]:
 
 __all__ = [
     "END",
+    "GateMode",
+    "StageGatePolicy",
     "WORKFLOW_DIR",
     "WorkflowDefinition",
     "WorkflowEdgeDef",

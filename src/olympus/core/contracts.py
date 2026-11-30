@@ -12,6 +12,7 @@ from typing import Annotated, Any, ClassVar, Literal, Self
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from olympus.core.fingerprint import content_hash
 
@@ -156,6 +157,341 @@ class CritiqueNote(StrictModel):
     evidence_refs: list[str] = Field(default_factory=list)
     resolved: bool = False
     resolution_note: str | None = None
+
+
+def _is_none_val(value: object) -> bool:
+    return value is None
+
+
+ChallengeKind = Literal["fact_verification", "risk"]
+DissentDisposition = Literal["adopt", "accept_risk", "defer_out_of_scope"]
+
+_EVIDENCE_REF_RE = re.compile(r"^(?P<path>[^\s:]+):(?P<start>[1-9]\d*)(?:-(?P<end>[1-9]\d*))?$")
+_NOTE_WORD_RE = re.compile(r"[a-z0-9_]{2,}|[\u3400-\u9fff]{2,}")
+_SEVERITY_RANK = {CritiqueSeverity.WARNING: 1, CritiqueSeverity.BLOCKING: 2}
+
+
+def _normalize_repo_item(raw: str) -> str:
+    return re.sub(r"^(?:\./)+", "", raw.strip().replace("\\", "/")).strip("/")
+
+
+def _check_evidence_refs(refs: Sequence[str]) -> None:
+    for ref in refs:
+        match = _EVIDENCE_REF_RE.match(ref.strip())
+        if match is None:
+            raise ValueError(f"evidence ref must be workspace-relative 'path:line', got {ref!r}")
+        _normalize_repo_relative_path(match.group("path"), field_name="evidence_refs")
+        if match.group("end") and int(match.group("end")) < int(match.group("start")):
+            raise ValueError(f"evidence ref line range is inverted: {ref!r}")
+
+
+class _RouteBase(StrictModel):
+    option_id: str = Field(min_length=1)
+    target_paths: list[str] = Field(min_length=1)
+    key_seams: list[str] = Field(default_factory=list)
+    assumptions: list[str] = Field(default_factory=list)
+    tradeoffs: list[str] = Field(default_factory=list)
+    invalidated: bool = False
+    invalidated_reason: str | None = None
+
+    @model_validator(mode="after")
+    def _check_route(self) -> Self:
+        if any(not path.strip() for path in self.target_paths):
+            raise ValueError(f"{self.option_id} has an empty target path")
+        if self.invalidated and not (self.invalidated_reason or "").strip():
+            raise ValueError(f"invalidated route {self.option_id} must state a reason")
+        return self
+
+
+class RepoContextBrief(StrictModel):
+    summary: str = Field(min_length=1)
+    relevant_paths: list[str] = Field(default_factory=list)
+    key_seams: list[str] = Field(default_factory=list)
+    existing_constraints: list[str] = Field(default_factory=list)
+
+
+class RouteOption(_RouteBase):
+    constraint_axis: Literal["minimal_diff", "clean_seam", "failure_first", "custom"]
+    custom_constraint: str | None = None
+    summary: str = Field(min_length=1)
+    estimated_blast_radius: Literal["small", "medium", "large"] = "medium"
+    revision_index: int = Field(default=0, ge=0)
+    near_duplicate_warning: str | None = None
+
+
+class ChallengeItem(StrictModel):
+    challenge_id: str = Field(min_length=1)
+    target_option_id: str = Field(min_length=1)
+    kind: ChallengeKind
+    severity: CritiqueSeverity = CritiqueSeverity.WARNING
+    summary: str = Field(min_length=1)
+    evidence_refs: list[str] = Field(default_factory=list)
+    affected_premise: str | None = None
+    resolved: bool = False
+    disposition: DissentDisposition | None = None
+    resolution_note: str | None = None
+
+    @property
+    def fact_verified(self) -> bool:
+        return self.kind == "fact_verification" and bool(self.evidence_refs)
+
+    @model_validator(mode="after")
+    def _validate_challenge_evidence(self) -> ChallengeItem:
+        if self.kind == "fact_verification" and not self.evidence_refs:
+            raise ValueError(f"ChallengeItem {self.challenge_id} requires evidence_refs")
+        if self.kind == "risk" and not (self.affected_premise or "").strip():
+            raise ValueError(f"ChallengeItem {self.challenge_id} requires affected_premise")
+        _check_evidence_refs(self.evidence_refs)
+        return self
+
+
+class DivergencePoint(StrictModel):
+    divergence_id: str = Field(min_length=1)
+    axis: str = Field(min_length=1)
+    option_ids: list[str] = Field(min_length=2)
+    statement: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _require_distinct_options(self) -> DivergencePoint:
+        if len({oid.strip() for oid in self.option_ids if oid.strip()}) < 2:
+            raise ValueError(f"DivergencePoint {self.divergence_id} requires >= 2 distinct options")
+        return self
+
+
+class DeliberationReview(StrictModel):
+    challenges: list[ChallengeItem] = Field(default_factory=list)
+    divergences: list[DivergencePoint] = Field(default_factory=list)
+
+
+class ChallengeResponse(StrictModel):
+    challenge_id: str = Field(min_length=1)
+    decision: Literal["revised", "accepted_tradeoff"]
+    diff_summary: str = ""
+    claimed_tradeoff: str = ""
+
+    @model_validator(mode="after")
+    def _require_structured_answer(self) -> ChallengeResponse:
+        if self.decision == "revised" and not self.diff_summary.strip():
+            raise ValueError(f"response to {self.challenge_id} requires diff_summary")
+        if self.decision == "accepted_tradeoff" and not self.claimed_tradeoff.strip():
+            raise ValueError(f"response to {self.challenge_id} requires claimed_tradeoff")
+        return self
+
+
+class OptionRevision(_RouteBase):
+    revision_index: int = Field(default=1, ge=1)
+    summary: str = ""
+    responses: list[ChallengeResponse] = Field(default_factory=list)
+
+
+class DissentDispositionRecord(StrictModel):
+    challenge_id: str = Field(min_length=1)
+    disposition: DissentDisposition
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class DirectionDecision(FingerprintedModel):
+    decision_id: str = Field(default_factory=lambda: new_id("dec"))
+    spec_hash: str = Field(min_length=1)
+    selected_option_id: str = Field(min_length=1)
+    absorbed_points: list[str] = Field(default_factory=list)
+    instructions: str = ""
+    dissent_dispositions: list[DissentDispositionRecord] = Field(default_factory=list)
+
+    def _hash_payload(self) -> dict[str, Any]:
+        return self.model_dump(exclude={"content_hash"}, mode="python")
+
+
+class DeliberationChoice(StrictModel):
+    choice_id: str = Field(min_length=1)
+    question: str = Field(min_length=1)
+    options: list[str] = Field(default_factory=list)
+    why_it_matters: str = ""
+    recommended_default: str | None = None
+    blocking: bool = True
+
+
+class CodeConflictItem(StrictModel):
+    conflict_id: str = Field(min_length=1)
+    summary: str = Field(min_length=1)
+    evidence_refs: list[str] = Field(min_length=1)
+    blocking: bool = False
+
+    @model_validator(mode="after")
+    def _check_evidence(self) -> CodeConflictItem:
+        _check_evidence_refs(self.evidence_refs)
+        return self
+
+
+class DeliberationSummary(StrictModel):
+    stage: Literal["align_deliberation", "design_deliberation", "design_spec"]
+    choices: list[DeliberationChoice] = Field(default_factory=list)
+    code_conflicts: list[CodeConflictItem] = Field(default_factory=list)
+    blocking_notes: list[CritiqueNote] = Field(default_factory=list)
+    merged_notes: list[CritiqueNote] = Field(default_factory=list)
+    suppressed_duplicates: int = Field(default=0, ge=0)
+
+    @property
+    def unresolved_blocking_ids(self) -> list[str]:
+        note_ids = [note.id for note in self.blocking_notes if not note.resolved]
+        conflict_ids = [
+            conflict.conflict_id
+            for conflict in self.code_conflicts
+            if conflict.blocking and conflict.conflict_id not in note_ids
+        ]
+        return [*note_ids, *conflict_ids]
+
+    @property
+    def has_open_items(self) -> bool:
+        return bool(
+            self.choices
+            or self.code_conflicts
+            or any(not note.resolved for note in self.merged_notes)
+        )
+
+
+def _text_shingles(text: str) -> set[str]:
+    shingles: set[str] = set()
+    for token in _NOTE_WORD_RE.findall(" ".join(text.lower().split())):
+        is_cjk = "\u3400" <= token[0] <= "\u9fff" and len(token) > 2
+        if is_cjk:
+            shingles.update(token[idx : idx + 2] for idx in range(len(token) - 1))
+        else:
+            shingles.add(token)
+    return shingles
+
+
+def _jaccard(left: set[str], right: set[str]) -> float:
+    return len(left & right) / len(left | right) if left and right else 0.0
+
+
+def norm_alnum(text: str) -> str:
+    """Normalize text to lowercase alphanumeric/space tokens for deterministic deduplication."""
+    return " ".join("".join(ch for ch in text.lower() if ch.isalnum() or ch.isspace()).split())
+
+
+def merge_critique_notes(
+    notes: Sequence[CritiqueNote], *, similarity_threshold: float = 0.65
+) -> tuple[list[CritiqueNote], int]:
+    merged: list[CritiqueNote] = []
+    shingles: list[set[str]] = []
+    suppressed = 0
+    for note in notes:
+        current_shingles = _text_shingles(note.summary)
+        normalized = norm_alnum(note.summary)
+        note_refs = set(note.evidence_refs)
+        hit = next(
+            (
+                idx
+                for idx, existing in enumerate(merged)
+                if (normalized and normalized == norm_alnum(existing.summary))
+                or (sim := _jaccard(current_shingles, shingles[idx])) >= similarity_threshold
+                or (bool(note_refs & set(existing.evidence_refs)) and sim >= 0.35)
+            ),
+            None,
+        )
+        if hit is None:
+            merged.append(note)
+            shingles.append(current_shingles)
+            continue
+        suppressed += 1
+        existing = merged[hit]
+        merged_refs = list(dict.fromkeys([*existing.evidence_refs, *note.evidence_refs]))
+        merged[hit] = existing.model_copy(
+            update={
+                "evidence_refs": merged_refs,
+                "severity": max(
+                    existing.severity, note.severity, key=lambda item: _SEVERITY_RANK[item]
+                ),
+            }
+        )
+        shingles[hit] |= current_shingles
+    return merged, suppressed
+
+
+def detect_near_duplicate_routes(
+    options: Sequence[RouteOption], *, overlap_threshold: float = 0.75
+) -> list[tuple[str, str]]:
+    normed = [
+        (
+            opt.option_id,
+            {path for raw in opt.target_paths if (path := _normalize_repo_item(raw))},
+            {seam for raw in opt.key_seams if (seam := _normalize_repo_item(raw))},
+        )
+        for opt in options
+    ]
+    pairs: list[tuple[str, str]] = []
+    for idx, (left_id, left_paths, left_seams) in enumerate(normed):
+        for right_id, right_paths, right_seams in normed[idx + 1 :]:
+            seam_sim = (
+                1.0 if (not left_seams and not right_seams) else _jaccard(left_seams, right_seams)
+            )
+            path_sim = _jaccard(left_paths, right_paths)
+            if left_id != right_id and min(path_sim, seam_sim) >= overlap_threshold:
+                pairs.append((left_id, right_id))
+    return pairs
+
+
+def _route_structural_signature(
+    route: _RouteBase,
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    return (
+        frozenset(p for raw in route.target_paths if (p := _normalize_repo_item(raw))),
+        frozenset(s for raw in route.key_seams if (s := _normalize_repo_item(raw))),
+        frozenset(a.strip() for a in route.assumptions if a.strip()),
+    )
+
+
+def validate_revision_answers(
+    revision: OptionRevision,
+    challenges: Sequence[ChallengeItem],
+    *,
+    previous: RouteOption | OptionRevision | None = None,
+) -> list[str]:
+    owned = {c.challenge_id for c in challenges if c.target_option_id == revision.option_id}
+    answered = [resp.challenge_id for resp in revision.responses]
+    missing_ids = () if revision.invalidated else sorted(owned - set(answered))
+    errors = [
+        f"{label}: {', '.join(ids)}"
+        for label, ids in (
+            ("unanswered challenges", missing_ids),
+            ("duplicated responses", sorted({cid for cid in answered if answered.count(cid) > 1})),
+            ("responses target unknown challenges", sorted(set(answered) - owned)),
+        )
+        if ids
+    ]
+    if (
+        previous is not None
+        and not revision.invalidated
+        and any(resp.decision == "revised" for resp in revision.responses)
+        and _route_structural_signature(previous) == _route_structural_signature(revision)
+    ):
+        errors.append("revision claims 'revised' without structural changes")
+    return errors
+
+
+def pending_blocking_challenge_ids(challenges: Sequence[ChallengeItem]) -> list[str]:
+    return [
+        challenge.challenge_id
+        for challenge in challenges
+        if (
+            challenge.severity == CritiqueSeverity.BLOCKING
+            and challenge.disposition is None
+            and not challenge.resolved
+        )
+    ]
+
+
+def unresolved_fact_challenge_ids(challenges: Sequence[ChallengeItem]) -> list[str]:
+    return [
+        challenge.challenge_id
+        for challenge in challenges
+        if (
+            challenge.kind == "fact_verification"
+            and challenge.disposition is None
+            and not challenge.resolved
+        )
+    ]
 
 
 class GoalSpec(FingerprintedModel):
@@ -344,6 +680,8 @@ class DesignSpec(FingerprintedModel):
         default_factory=list,
         description="Choices and costs affecting the existing system, deployment or rollback.",
     )
+    selected_option_id: SkipJsonSchema[str | None] = Field(default=None, exclude_if=_is_none_val)
+    decision_ref: SkipJsonSchema[str | None] = Field(default=None, exclude_if=_is_none_val)
     status: SpecStatus = SpecStatus.DRAFT
 
     def _hash_payload(self) -> dict[str, Any]:
@@ -361,6 +699,9 @@ class DesignSpec(FingerprintedModel):
             payload.pop("strategy_rationale", None)
         if not self.design_tradeoffs:
             del payload["design_tradeoffs"]
+        for opt_key in ("selected_option_id", "decision_ref"):
+            if payload.get(opt_key) is None:
+                payload.pop(opt_key, None)
         for iface in payload.get("interfaces", []):
             if not iface.get("input_schema"):
                 iface.pop("input_schema", None)
@@ -378,6 +719,12 @@ class DesignSpec(FingerprintedModel):
             f"- Bound spec: {self.spec_id or '(none)'}",
             f"- Spec hash: {self.spec_hash or '(none)'}",
         ]
+        for lbl, val in (
+            ("Selected route", self.selected_option_id),
+            ("Decision ref", self.decision_ref),
+        ):
+            if val:
+                lines.append(f"- {lbl}: {val}")
         if self.execution_strategy is not None:
             lines.append(f"- Execution strategy: {self.execution_strategy.value}")
         if self.strategy_rationale:
