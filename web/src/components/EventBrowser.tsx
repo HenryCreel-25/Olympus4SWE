@@ -40,7 +40,7 @@ export function EventBrowser({ projection, workbench, onReplay, initialSeq }: {
   const visible = useMemo(() => rows.filter(({ record, keyEvent, label, category }) => {
     if ((!all && !keyEvent) || filters.some(([field]) => selected[field] && selected[field] !== record[field])) return false;
     if (exactSeq !== undefined) return record.event_seq === exactSeq;
-    return !query || [record.event_type, record.stage, record.actor, record.task_id, record.summary,
+    return !query || [record.event_type, record.stage, record.actor, record.task_id, record.tool, record.summary,
       label ? t(label) : "", category ? t(category) : ""].some(value => value?.toLocaleLowerCase(locale).includes(query));
   }), [all, exactSeq, locale, query, rows, selected, t]);
   const last = Math.max(0, Math.ceil(visible.length / PAGE_SIZE) - 1);
@@ -100,7 +100,7 @@ export function EventBrowser({ projection, workbench, onReplay, initialSeq }: {
       {visible.slice(current * PAGE_SIZE, (current + 1) * PAGE_SIZE).map(({ record, label, category }) => {
         const evidence = JSON.stringify(record, null, 2);
         const taskId = record.task_id;
-        const metadata = [record.actor, taskId, record.stage].filter(Boolean).join(" · ");
+        const metadata = [record.actor, taskId, record.stage, record.tool].filter(Boolean).join(" · ");
         return <li key={record.event_seq}>
           <details>
             <summary>

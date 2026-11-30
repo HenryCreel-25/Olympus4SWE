@@ -6,6 +6,7 @@ import type { Workbench, WorkbenchState } from "../state/workbench";
 import { ExecutionTimeline } from "./ExecutionTimeline";
 import { DesignSpecCard, GoalSpecCard } from "./spec";
 import { ModelUsagePanel } from "./ModelUsagePanel";
+import { ToolUsagePanel } from "./ToolUsagePanel";
 import { Badge, Notice } from "./ui";
 
 export function DesignView({ state, workbench }: { state: WorkbenchState; workbench: Workbench }) {
@@ -170,6 +171,7 @@ export function WaterfallView({ state, workbench, onReplay }: {
       {state.view === "waterfall" && projection && projection.run_id === state.runId && (
         <Fragment key={projection.run_id}>
           <ModelUsagePanel projection={projection} />
+          <ToolUsagePanel projection={projection} workbench={workbench} />
           <ExecutionTimeline projection={projection} workbench={workbench} onReplay={onReplay} />
         </Fragment>
       )}

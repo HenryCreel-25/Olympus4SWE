@@ -4,6 +4,25 @@
  * Chinese keys map to EN; English keys map to ZH.
  */
 export const EN: Record<string, string> = {
+  "工具调用统计": "Tool usage",
+  "查看工具统计": "View tool usage",
+  "工具调用已结束": "Tool call finished",
+  "未归属任务": "No recorded task",
+  "当前筛选没有工具完成记录。": "No tool completions match these filters.",
+  "这次运行没有记录工具完成事件。": "No tool completion events were recorded for this run.",
+  "调用记录": "Recorded calls",
+  "成功率（已知结果）": "Success rate (known outcomes)",
+  "有耗时记录": "Timed calls",
+  "按工具汇总": "Tool breakdown",
+  "工具名称未显示": "Tool name omitted",
+  "工具名称": "Tool",
+  "工具错误": "Errors",
+  "工具拒绝": "Denied",
+  "累计耗时": "Total duration",
+  "最近一条证据": "Latest evidence",
+  "（{n} 条计时）": "({n} timed)",
+  "按记录的累计耗时排序。拒绝计入已知结果，无法确认的耗时留空。":
+    "Sorted by recorded total duration. Denied calls count as known outcomes. Unconfirmed durations are blank.",
   "执行时间轴": "Execution timeline",
   "查看并行执行记录": "View parallel execution",
   "已确认执行区间": "Confirmed execution intervals",

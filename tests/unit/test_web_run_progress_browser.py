@@ -487,6 +487,81 @@ def test_waterfall_model_usage_reconciles_live_budget_with_settlement_evidence(w
     assert not writes
 
 
+def test_waterfall_tool_usage_uses_completed_events_and_opens_safe_evidence(workbench, browser):
+    store, _, url = workbench
+    run_id = store.create_run(title="Tool outcomes")
+    empty = store.create_run(title="Tool coverage unavailable")
+    fake_key = "sk-fixture-private-tool"
+    empty_start = {"tool": "read_file", "task_id": "T1", "step": 0}
+    store.append_event(run_id=empty, stage="orchestrate", actor="hephaestus",
+                       event_type="agent.tool_started", payload=empty_start)
+    store.append_event(run_id=run_id, stage="orchestrate", actor="hephaestus",
+                       event_type="agent.tool_started", payload=empty_start)
+    for tool, status, ms, actor, task in (
+        ("read_file", "ok", 120, "hephaestus", "T1"),
+        ("read_file", "error", 0, "momus", "T2"),
+        ("run_bash", "denied", 30, "momus", "T2"),
+        ("read_file", None, None, "momus", None),
+        (fake_key, None, -1, fake_key, None),
+    ):
+        event = store.append_event(
+            run_id=run_id, stage="orchestrate", actor=actor, event_type="agent.tool_finished",
+            payload={"tool": tool, "status": status, "duration_ms": ms, "task_id": task,
+                     "arguments": fake_key, "error_signature": fake_key, "output": fake_key},
+        )
+        if status == "ok":
+            success_seq = event.event_seq
+
+    page = browser.new_page()
+    events_url = f"{url}/api/runs/{run_id}/events?after_seq=0"
+    reads, writes = [], []
+
+    def capture(request):
+        if request.url == events_url:
+            reads.append(request.url)
+        if request.url.startswith(f"{url}/api/") and request.method != "GET":
+            writes.append(request.method)
+
+    page.on("request", capture)
+    page.goto(f"{url}/?run={run_id}&lang=en#waterfall")
+    expect = playwright.expect
+    panel = page.get_by_role("region", name="Tool usage")
+    expect(panel).to_be_visible()
+    assert not reads
+    panel.get_by_text("View tool usage", exact=True).click()
+    table = panel.get_by_role("region", name="Tool breakdown")
+    expect(table).to_be_visible()
+    assert reads == [events_url]
+    expect(panel).to_contain_text("33.3% · 1 / 3")
+    expect(panel).to_contain_text("2 / 5")
+    expect(table.get_by_role("rowheader").first).to_have_text("read_file")
+    expect(table).to_contain_text("Tool name omitted")
+    expect(table.get_by_role("row").filter(has_text="read_file")).to_contain_text("120 ms")
+    expect(panel).not_to_contain_text(fake_key)
+
+    agents = panel.get_by_label("Filter by agent")
+    tasks = panel.get_by_label("Filter by task")
+    agents.select_option(label="hephaestus")
+    tasks.select_option(label="T2")
+    expect(panel).to_contain_text("No tool completions match these filters.")
+    tasks.select_option(label="T1")
+    expect(table).to_contain_text("100% · 1 / 1")
+    expect(table.get_by_role("rowheader")).to_have_count(1)
+    table.get_by_role("button", name=f"Inspect event {success_seq}").click()
+    expect(page.get_by_role("searchbox", name="Search run events")).to_have_value(f"#{success_seq}")
+    event_view = page.get_by_role("list", name="Run events")
+    event_view.locator("summary").click()
+    payload = event_view.locator("pre")
+    expect(payload).to_contain_text('"tool_duration_ms": 120')
+    expect(payload).to_contain_text('"tool_outcome": "ok"')
+    expect(payload).not_to_contain_text(fake_key)
+
+    page.goto(f"{url}/?run={empty}&lang=en#waterfall")
+    panel.get_by_text("View tool usage", exact=True).click()
+    expect(panel).to_contain_text("No tool completion events were recorded for this run.")
+    assert not writes
+
+
 def test_waterfall_model_usage_hides_prior_run_and_handles_empty_ledger(workbench, browser):
     store, run_id, url = workbench
     empty_id = store.create_run(title="Empty usage ledger")

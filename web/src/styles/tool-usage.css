@@ -1,0 +1,34 @@
+.tool-usage { margin-block: var(--space-4); }
+.tool-usage summary { cursor: pointer; }
+.tool-usage-body { display: grid; gap: var(--space-3); margin-block-start: var(--space-3); }
+.tool-usage-body > p { margin: 0; }
+.tool-usage-tools {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+.tool-usage-tools label {
+  display: grid;
+  gap: var(--space-1);
+  inline-size: min(100%, 16rem);
+  min-inline-size: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+.tool-usage-tools select { min-inline-size: 0; }
+.tool-usage-tools > .badge { margin-inline-start: auto; margin-block-end: var(--space-2); }
+.tool-usage-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr));
+  gap: var(--space-3);
+}
+.tool-usage-stats > div {
+  border-inline-start: 1px solid var(--rule);
+  padding-inline-start: var(--space-3);
+}
+.tool-usage-table td,
+.tool-usage-table tbody th { font-family: var(--face-mono); }
+.tool-usage-table td { white-space: nowrap; }
+.tool-usage-table small { color: var(--text-muted); }
+.tool-usage-table .btn { padding-inline: var(--space-2); }
