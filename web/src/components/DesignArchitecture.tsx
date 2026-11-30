@@ -13,7 +13,7 @@ export function DesignArchitecture({ design, projection, active, table, onTask }
   design: DesignSpec; projection: RunProjection; active: boolean; table: ReactNode; onTask: (id: string) => void;
 }) {
   const t = useT();
-  const [graph, setGraph] = useState(false);
+  const [graph, setGraph] = useState(true);
   const [selection, setSelection] = useState<ArchitectureSelection>();
   const structure = useMemo(() => designStructure(design), [design]);
   const module = selection?.kind === "module" ? structure.modules.get(selection.id) : undefined;
