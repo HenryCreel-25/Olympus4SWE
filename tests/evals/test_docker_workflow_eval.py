@@ -908,6 +908,8 @@ def test_proxy_forwarding_uv_python_mount_and_opencode_driver_wiring(
     uv_py_empty.mkdir()
     fake_opencode = tmp_path / "opencode"
     fake_opencode.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_uv = tmp_path / "uv"
+    fake_uv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
 
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
     monkeypatch.setenv("https_proxy", "http://user:pass@127.0.0.1:7890")
@@ -933,6 +935,7 @@ def test_proxy_forwarding_uv_python_mount_and_opencode_driver_wiring(
             output_dir=tmp_path / "out",
             source_root=source_root,
             uv_python_dir=uv_py_dir,
+            uv_bin=fake_uv,
             opencode_bin=fake_opencode,
             forward_host_proxy=True,
             extra_envs={"HTTPS_PROXY": "http://127.0.0.1:9999"},
@@ -953,11 +956,55 @@ def test_proxy_forwarding_uv_python_mount_and_opencode_driver_wiring(
     run_calls = [c for c in runner.calls if c[1] == "run"]
     assert len(run_calls) == 1
     assert f"{uv_py_dir.resolve()}:{uv_py_dir.resolve()}:ro" in run_calls[0]
+    assert f"{fake_uv.resolve()}:/opt/olympus-host-bin/uv:ro" in run_calls[0]
     assert f"{fake_opencode.resolve()}:/usr/local/bin/opencode:ro" in run_calls[0]
+    assert "OLYMPUS_ALLOW_UNSANDBOXED_REPRO=1" in captured_env_files[0]
     assert "HTTP_PROXY=http://127.0.0.1:7890" in captured_env_files[0]
     assert "HTTPS_PROXY=http://127.0.0.1:9999" in captured_env_files[0]
     assert "https_proxy=" not in captured_env_files[0]
     assert f"UV_PYTHON_INSTALL_DIR={uv_py_dir.resolve()}" in captured_env_files[0]
+
+    verifier_calls = [
+        c[-1] for c in runner.calls if c[1] == "exec" and "bash /tests/test.sh" in c[-1]
+    ]
+    assert len(verifier_calls) == 1
+    assert "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY" in verifier_calls[0]
+    install_calls = [c[-1] for c in runner.calls if c[1] == "exec" and "tar -xzf" in c[-1]]
+    assert len(install_calls) == 1
+    assert "/opt/olympus-host-bin/uv --version >/dev/null 2>&1" in install_calls[0]
+
+    # Fingerprint must distinguish uv_bin toggle and env values whose keys contain "key".
+    task_obj = DockerBenchmarkTask.from_dir(tasks_root / "t1")
+    arm_obj = WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix")
+    ev_a = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "fpa",
+            source_root=source_root,
+            uv_bin=fake_uv,
+            extra_envs={"UV_KEYRING_PROVIDER": "disabled"},
+        )
+    )
+    ev_b = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "fpb",
+            source_root=source_root,
+            uv_bin=fake_uv,
+            extra_envs={"UV_KEYRING_PROVIDER": "subprocess"},
+        )
+    )
+    ev_c = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "fpc",
+            source_root=source_root,
+            uv_bin=None,
+            extra_envs={"UV_KEYRING_PROVIDER": "disabled"},
+        )
+    )
+    fp_a = ev_a._trial_fingerprint(task_obj, arm_obj, source_digest="s", image="i")
+    fp_b = ev_b._trial_fingerprint(task_obj, arm_obj, source_digest="s", image="i")
+    fp_c = ev_c._trial_fingerprint(task_obj, arm_obj, source_digest="s", image="i")
+    assert fp_a != fp_b
+    assert fp_a != fp_c
 
     # Host uv_python_dir without cpython-3.13 must NOT be mounted read-only.
     runner2 = _EnvCaptureRunner(

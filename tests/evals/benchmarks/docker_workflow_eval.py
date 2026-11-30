@@ -68,6 +68,7 @@ DEFAULT_PROVIDERS_CONTAINER_PATH = "/tmp/olympus-providers.json"
 DEFAULT_INSTRUCTION_CONTAINER_PATH = "/tmp/olympus-instruction.txt"
 DEFAULT_HILLCLIMB_CONTAINER_PATH = "/tmp/olympus-hillclimb-config.json"
 DEFAULT_ARCHIVE_CONTAINER_PATH = "/tmp/olympus-src.tar.gz"
+DEFAULT_HOST_UV_CONTAINER_PATH = "/opt/olympus-host-bin/uv"
 DEFAULT_AGENT_PGID_FILE = "/tmp/olympus-agent.pgid"
 DEFAULT_REWARD_PATH = "/logs/verifier/reward.txt"
 
@@ -519,7 +520,9 @@ class EvalRunOptions:
     network: str = "host"
     uv_cache_dir: Path | None = None
     uv_python_dir: Path | None = None
+    uv_bin: Path | None = None
     forward_host_proxy: bool = True
+    allow_unsandboxed_repro: bool = True
     opencode_bin: Path | None = None
     agent_timeout_override_sec: float | None = None
     verifier_timeout_override_sec: float | None = None
@@ -1380,6 +1383,13 @@ class DockerWorkflowEvaluator:
             "providers_digest": _providers_config_digest(self.options.providers_file),
             "effective_model": self._resolve_effective_model(arm),
             "hillclimb_digest": _hillclimb_content_digest(task, arm),
+            "allow_unsandboxed_repro": self.options.allow_unsandboxed_repro,
+            "host_uv_enabled": bool(self.options.uv_bin and self.options.uv_bin.is_file()),
+            "extra_envs_digest": hashlib.sha256(
+                json.dumps(dict(self.options.extra_envs), sort_keys=True, ensure_ascii=True).encode(
+                    "utf-8"
+                )
+            ).hexdigest(),
             "arm": asdict(arm),
             "agent_timeout": (
                 self.options.agent_timeout_override_sec
@@ -1459,6 +1469,8 @@ class DockerWorkflowEvaluator:
                 "rm -rf /tmp/olympus-src && mkdir -p /tmp/olympus-src",
                 f"tar -xzf {shlex.quote(DEFAULT_ARCHIVE_CONTAINER_PATH)} -C /tmp/olympus-src",
                 "export UV_LINK_MODE=copy",
+                f"if {shlex.quote(DEFAULT_HOST_UV_CONTAINER_PATH)} --version >/dev/null 2>&1; "
+                'then export PATH="/opt/olympus-host-bin:$PATH"; fi',
                 build_install_script(install_target="/tmp/olympus-src", olympus_bin="olympus"),
             ]
         )
@@ -1567,6 +1579,8 @@ class DockerWorkflowEvaluator:
                 "UV_LINK_MODE": "copy",
                 "OLYMPUS_NON_INTERACTIVE": "1",
             }
+            if self.options.allow_unsandboxed_repro:
+                envs["OLYMPUS_ALLOW_UNSANDBOXED_REPRO"] = "1"
             if self.options.forward_host_proxy and self.options.network == "host":
                 explicit_lower = {k.lower() for k in self.options.extra_envs}
                 for proxy_key in (
@@ -1597,6 +1611,9 @@ class DockerWorkflowEvaluator:
                     (self.options.uv_cache_dir.expanduser().resolve(), "/root/.cache/uv", False)
                 )
                 envs["UV_CACHE_DIR"] = "/root/.cache/uv"
+            if self.options.uv_bin and self.options.uv_bin.is_file():
+                uv_host = self.options.uv_bin.expanduser().resolve()
+                mounts.append((uv_host, DEFAULT_HOST_UV_CONTAINER_PATH, True))
             if self.options.uv_python_dir and _uv_python_dir_has_313(
                 self.options.uv_python_dir.expanduser().resolve()
             ):
@@ -1799,6 +1816,7 @@ class DockerWorkflowEvaluator:
                     else task.verifier_timeout_sec
                 )
                 verifier_res = await container.exec(
+                    "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy; "
                     "chmod +x /tests/test.sh 2>/dev/null || true; bash /tests/test.sh",
                     timeout=verifier_timeout,
                     cwd=workspace,
@@ -2230,6 +2248,19 @@ def write_scorecard_artifacts(
     return json_path, md_path, scorecard
 
 
+def _parse_env_pairs(raw_items: Sequence[str]) -> dict[str, str]:
+    envs: dict[str, str] = {}
+    for item in raw_items:
+        if "=" not in item:
+            raise ValueError(f"--env expects 'KEY=VALUE', got {item!r}")
+        key, val = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise ValueError(f"--env missing variable name in {item!r}")
+        envs[key] = val
+    return envs
+
+
 def _parse_arm_cli_args(raw_items: Sequence[str]) -> dict[str, list[str]]:
     per_arm: dict[str, list[str]] = {}
     for item in raw_items:
@@ -2318,6 +2349,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Do not forward host HTTP/HTTPS/NO_PROXY env vars into host-network containers.",
     )
     parser.add_argument(
+        "--disallow-unsandboxed-repro",
+        action="store_true",
+        help="Do not set OLYMPUS_ALLOW_UNSANDBOXED_REPRO=1 inside eval Docker containers.",
+    )
+    parser.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        help="Extra container environment variable as KEY=VALUE (repeatable).",
+    )
+    parser.add_argument(
         "--uv-cache-dir",
         type=Path,
         default=Path.home() / ".cache" / "uv",
@@ -2328,6 +2370,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path.home() / ".local" / "share" / "uv" / "python",
         help="Host uv Python install directory mounted read-only into containers.",
+    )
+    parser.add_argument(
+        "--uv-bin",
+        type=Path,
+        default=None,
+        help="Host uv binary mounted read-only at /opt/olympus-host-bin/uv for setup.",
+    )
+    parser.add_argument(
+        "--no-host-uv",
+        action="store_true",
+        help="Disable mounting the host uv binary into containers.",
     )
     parser.add_argument(
         "--no-uv-cache",
@@ -2456,6 +2509,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             else None
         )
     )
+    uv_bin_raw = args.uv_bin
+    if uv_bin_raw is None and not args.no_host_uv:
+        discovered_uv = shutil.which("uv")
+        uv_bin_raw = Path(discovered_uv) if discovered_uv else None
+    uv_bin = (
+        None
+        if args.no_host_uv
+        else (
+            uv_bin_raw.expanduser().resolve()
+            if uv_bin_raw and uv_bin_raw.expanduser().is_file()
+            else None
+        )
+    )
     opencode_raw = args.opencode_bin
     if opencode_raw is None:
         discovered = shutil.which("opencode")
@@ -2471,13 +2537,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         network=args.network,
         uv_cache_dir=uv_cache_dir,
         uv_python_dir=uv_python_dir,
+        uv_bin=uv_bin,
         forward_host_proxy=not args.no_forward_proxy,
+        allow_unsandboxed_repro=not args.disallow_unsandboxed_repro,
         opencode_bin=opencode_bin,
         agent_timeout_override_sec=args.agent_timeout,
         verifier_timeout_override_sec=args.verifier_timeout,
         resume=not args.no_resume,
         keep_containers=args.keep_containers,
         pricing_by_model=load_key_ledger_pricing(),
+        extra_envs=_parse_env_pairs(args.env),
     )
     evaluator = DockerWorkflowEvaluator(options)
     results = asyncio.run(evaluator.run_matrix(tasks, arms, concurrency=args.concurrency))
