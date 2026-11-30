@@ -1,0 +1,894 @@
+"""Unit and real-shell behavior tests for the local Docker workflow A/B evaluator."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.evals.benchmarks.docker_workflow_eval import (
+    DockerBenchmarkTask,
+    DockerWorkflowContainer,
+    DockerWorkflowEvaluator,
+    EvalRunOptions,
+    ModelPricing,
+    TrialResult,
+    WorkflowArmSpec,
+    _last_trace_node,
+    _redact_structure,
+    _redact_text,
+    build_node_trace_command,
+    build_patch_capture_command,
+    build_session_start_command,
+    build_terminate_pgid_command,
+    classify_failure,
+    discover_tasks,
+    load_key_ledger_pricing,
+    main,
+    parse_node_trace_stdout,
+    parse_patch_capture_stdout,
+    parse_reward_text,
+    render_scorecard_markdown,
+    summarize_scorecard,
+    write_scorecard_artifacts,
+)
+from tests.evals.benchmarks.local_docker_judge import DockerCli
+from tests.evals.benchmarks.token_usage import BUDGET_SETTLED_DB_MARKER, zero_token_usage
+
+
+def _make_task(
+    root: Path,
+    name: str,
+    *,
+    category: str = "debugging",
+    difficulty: str = "medium",
+    image: str = "example/bench:latest",
+    instruction: str = "Fix the bug in module foo.",
+    with_hillclimb: bool = False,
+) -> Path:
+    task_dir = root / name
+    (task_dir / "tests").mkdir(parents=True)
+    (task_dir / "instruction.md").write_text(instruction, encoding="utf-8")
+    (task_dir / "tests" / "test.sh").write_text("#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n")
+    (task_dir / "task.toml").write_text(
+        f"""
+[metadata]
+category = "{category}"
+difficulty = "{difficulty}"
+language = "python"
+
+[agent]
+timeout_sec = 300
+
+[verifier]
+timeout_sec = 120
+
+[environment]
+docker_image = "{image}"
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    if with_hillclimb:
+        (task_dir / "hillclimb_config.json").write_text(
+            json.dumps({"metric_command": "pytest -q", "direction": "minimize"}),
+            encoding="utf-8",
+        )
+    return task_dir
+
+
+def _make_source_checkout(root: Path) -> Path:
+    src = root / "olympus-src"
+    (src / "src" / "olympus").mkdir(parents=True)
+    (src / "pyproject.toml").write_text('[project]\nname = "olympus4swe"\n', encoding="utf-8")
+    (src / "src" / "olympus" / "__init__.py").write_text("", encoding="utf-8")
+    return src
+
+
+class _FakeDockerRunner:
+    """In-memory stub for ``subprocess.run`` driven by ``DockerCli``."""
+
+    def __init__(
+        self,
+        *,
+        envelope_by_workflow: dict[str, dict[str, Any]],
+        reward_by_workflow: dict[str, str | None],
+        patch_by_workflow: dict[str, str] | None = None,
+        db_budget_by_workflow: dict[str, list[Any]] | None = None,
+        trace_events: list[dict[str, Any]] | None = None,
+        timeout_workflows: set[str] | None = None,
+        verifier_timeout_workflows: set[str] | None = None,
+        discovered_repo: str | None = "/workspace/repo/proj",
+        fail_ready_probe: bool = False,
+    ) -> None:
+        self.calls: list[list[str]] = []
+        self.envelope_by_workflow = envelope_by_workflow
+        self.reward_by_workflow = reward_by_workflow
+        self.patch_by_workflow = patch_by_workflow or {}
+        self.db_budget_by_workflow = db_budget_by_workflow or {}
+        self.trace_events = trace_events or []
+        self.timeout_workflows = timeout_workflows or set()
+        self.verifier_timeout_workflows = verifier_timeout_workflows or set()
+        self.discovered_repo = discovered_repo
+        self.fail_ready_probe = fail_ready_probe
+        self._active_workflow = "unknown"
+
+    def __call__(
+        self,
+        argv: list[str],
+        *,
+        input: Any = None,
+        capture_output: bool = True,
+        text: bool = True,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        self.calls.append(list(argv))
+        sub = argv[1] if len(argv) > 1 else ""
+        if sub == "run":
+            return subprocess.CompletedProcess(argv, 0, stdout="cid-123\n", stderr="")
+        if sub in {"cp", "rm"}:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        if sub == "exec":
+            cmd = argv[-1]
+            if cmd == "true":
+                code = 1 if self.fail_ready_probe else 0
+                return subprocess.CompletedProcess(argv, code, stdout="", stderr="")
+            if "tar -xzf" in cmd:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout="/opt/olympus/venv/bin/olympus\n", stderr=""
+                )
+            if "--is-inside-work-tree" in cmd:
+                ok = bool(self.discovered_repo)
+                return subprocess.CompletedProcess(
+                    argv, 0 if ok else 128, stdout="true\n" if ok else "", stderr=""
+                )
+            if "rev-parse --verify HEAD" in cmd:
+                return subprocess.CompletedProcess(argv, 0, stdout="deadbeef\n", stderr="")
+            if "OLYMPUS_REPO=" in cmd:
+                stdout = f"OLYMPUS_REPO={self.discovered_repo}\n" if self.discovered_repo else ""
+                return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+            if "TERMINATED_NO_PGID" in cmd:
+                return subprocess.CompletedProcess(argv, 0, stdout="TERMINATED\n", stderr="")
+            if " session start " in cmd:
+                for wf in self.envelope_by_workflow:
+                    if f"--workflow {wf}" in cmd or f"--workflow '{wf}'" in cmd:
+                        self._active_workflow = wf
+                        break
+                if self._active_workflow in self.timeout_workflows:
+                    raise subprocess.TimeoutExpired(argv, timeout or 10)
+                env = self.envelope_by_workflow[self._active_workflow]
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(env), stderr="")
+            if BUDGET_SETTLED_DB_MARKER in cmd:
+                payload = self.db_budget_by_workflow.get(self._active_workflow)
+                stdout = json.dumps(payload) if payload else ""
+                return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+            if "# OLYMPUS_NODE_TRACE" in cmd:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=json.dumps(self.trace_events), stderr=""
+                )
+            if "# OLYMPUS_PATCH_CAPTURE" in cmd:
+                patch = self.patch_by_workflow.get(
+                    self._active_workflow,
+                    "diff --git a/foo.py b/foo.py\n--- a/foo.py\n+++ b/foo.py\n"
+                    "@@ -1 +1 @@\n-old\n+new\n",
+                )
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "patch": patch,
+                            "untracked_total": 0,
+                            "untracked_truncated": False,
+                            "binary_untracked": [],
+                        }
+                    ),
+                    stderr="",
+                )
+            if "bash /tests/test.sh" in cmd:
+                if self._active_workflow in self.verifier_timeout_workflows:
+                    raise subprocess.TimeoutExpired(argv, timeout or 10)
+                reward = self.reward_by_workflow.get(self._active_workflow)
+                parsed = parse_reward_text(reward)
+                exit_code = 0 if parsed is not None and parsed >= 1.0 else 1
+                stderr = "" if exit_code == 0 else "AssertionError: expected fixed behavior"
+                return subprocess.CompletedProcess(
+                    argv, exit_code, stdout="running tests...\n", stderr=stderr
+                )
+            if "/logs/verifier/reward.txt" in cmd:
+                reward = self.reward_by_workflow.get(self._active_workflow)
+                if reward is None:
+                    return subprocess.CompletedProcess(argv, 44, stdout="", stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout=f"{reward}\n", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+
+def test_real_shell_patch_capture_tracks_modified_untracked_and_invalid_base(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.name", "Eval"], cwd=repo, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "eval@example.com"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "a.py"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+    (repo / "new_file.py").write_text("y = 3\n", encoding="utf-8")
+    (repo / "extra.py").write_text("z = 4\n", encoding="utf-8")
+
+    cmd = build_patch_capture_command(str(repo), base_sha, max_untracked_files=1)
+    proc = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    patch, status = parse_patch_capture_stdout(proc.stdout)
+    assert "-x = 1" in patch and "+x = 2" in patch
+    assert "+z = 4" in patch or "+y = 3" in patch
+    assert "untracked_truncated(total=2)" in status
+
+    bad_cmd = build_patch_capture_command(str(repo), "0000000000000000000000000000000000000000")
+    bad_proc = subprocess.run(["/bin/sh", "-c", bad_cmd], capture_output=True, text=True)
+    assert bad_proc.returncode == 2
+
+
+def test_discover_tasks_filters_and_sorts_deterministically(tmp_path: Path) -> None:
+    _make_task(tmp_path, "swebenchpro_b", category="debugging")
+    _make_task(tmp_path, "swebenchpro_a", category="debugging")
+    _make_task(tmp_path, "deepswe_c", category="feature_request")
+    (tmp_path / "not_a_task").mkdir()
+
+    filtered = discover_tasks(tmp_path, categories=["debugging"], prefix="swebenchpro_")
+    assert [t.task_id for t in filtered] == ["swebenchpro_a", "swebenchpro_b"]
+
+    limited = discover_tasks(tmp_path, categories=["debugging"], limit=1)
+    assert [t.task_id for t in limited] == ["swebenchpro_a"]
+
+    explicit = discover_tasks(tmp_path, task_ids=["deepswe_c", "swebenchpro_b"])
+    assert [t.task_id for t in explicit] == ["deepswe_c", "swebenchpro_b"]
+
+
+def test_strict_reward_parser_and_secret_redaction_and_last_node() -> None:
+    assert parse_reward_text("1\n") == 1.0
+    assert parse_reward_text("0.75") == 0.75
+    assert parse_reward_text("error 200") is None
+    assert parse_reward_text("") is None
+    assert parse_reward_text(None) is None
+
+    redacted = _redact_text(
+        '{"api_key": "secret-val-12345"} Authorization: Bearer tok_987654321 sk-abcdefghijklmno',
+        secrets=("secret-val-12345",),
+    )
+    assert "secret-val-12345" not in redacted
+    assert "tok_987654321" not in redacted
+    assert "sk-abcdefghijklmno" not in redacted
+
+    trace = [
+        {"stage": "craft", "event_type": "craft.build_failed", "summary": {"node": "build"}},
+        {"stage": "session", "event_type": "session.failed", "summary": {"error": "boom"}},
+    ]
+    assert _last_trace_node(trace) == "build (craft.build_failed)"
+
+    cmd = build_node_trace_command("/tmp/state/olympus.db", "run-1")
+    assert "olympus.db" in cmd
+    assert parse_node_trace_stdout('noise\n[{"seq":1,"event_type":"craft.build_completed"}]\n') == [
+        {"seq": 1, "event_type": "craft.build_completed"}
+    ]
+
+    assert classify_failure(
+        resolved=True, status="completed", patch_lines=2, timed_out=False, infra_error=False
+    ) == "passed"
+    assert classify_failure(
+        resolved=True,
+        status="timeout",
+        patch_lines=2,
+        timed_out=True,
+        infra_error=False,
+    ) == "timeout"
+    assert classify_failure(
+        resolved=False,
+        status="completed",
+        patch_lines=2,
+        timed_out=False,
+        infra_error=False,
+        verifier_status="missing_reward",
+    ) == "verifier_error"
+
+
+def test_long_inline_hillclimb_json_does_not_raise_enametoolong(tmp_path: Path) -> None:
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "perf_1", category="perf")
+    source_root = _make_source_checkout(tmp_path)
+    long_json = json.dumps({"metric_command": "pytest -q " + "x" * 300, "direction": "minimize"})
+
+    runner = _FakeDockerRunner(
+        envelope_by_workflow={
+            "pstack_hillclimb": {
+                "run_id": "run-hill",
+                "status": "completed",
+                "message": "done",
+                "workflow": "pstack_hillclimb",
+            }
+        },
+        reward_by_workflow={"pstack_hillclimb": "1"},
+    )
+    evaluator = DockerWorkflowEvaluator(
+        EvalRunOptions(output_dir=tmp_path / "out", source_root=source_root),
+        cli=DockerCli(runner=runner),
+    )
+    task = DockerBenchmarkTask.from_dir(tasks_root / "perf_1")
+    arm = WorkflowArmSpec(
+        label="hill",
+        workflow="pstack_hillclimb",
+        hillclimb_config=long_json,
+        extra_cli_args=("--thinking", "low"),
+    )
+    result = asyncio.run(evaluator.run_trial(task, arm))
+    assert result.resolved is True
+    session_calls = [c[-1] for c in runner.calls if c[1] == "exec" and " session start " in c[-1]]
+    assert len(session_calls) == 1
+    assert "--hillclimb-config /tmp/olympus-hillclimb-config.json" in session_calls[0]
+    assert "--thinking low" in session_calls[0]
+
+
+def test_end_to_end_matrix_resume_fingerprint_and_scorecard(tmp_path: Path) -> None:
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "bug_1", category="debugging")
+    source_root = _make_source_checkout(tmp_path)
+    providers_file = tmp_path / "providers.json"
+    providers_file.write_text(
+        json.dumps(
+            {
+                "providers": [
+                    {
+                        "id": "acme",
+                        "default": True,
+                        "default_model": "demo-flash",
+                        "endpoints": [{"api_key": "super-secret-key-99999"}],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out"
+
+    runner = _FakeDockerRunner(
+        envelope_by_workflow={
+            "pstack_bugfix": {
+                "run_id": "run-bugfix",
+                "status": "completed",
+                "message": "Fixed using super-secret-key-99999",
+                "workflow": "pstack_bugfix",
+                "token_usage": {
+                    "llm_calls": 4,
+                    "input_tokens": 40_000,
+                    "output_tokens": 6_000,
+                    "reasoning_tokens": 1_000,
+                    "cache_read_tokens": 10_000,
+                    "cache_write_tokens": 0,
+                },
+            },
+            "repo_fast_patch": {
+                "run_id": "run-fast",
+                "status": "completed",
+                "message": "Patched quickly.",
+                "workflow": "repo_fast_patch",
+            },
+        },
+        db_budget_by_workflow={
+            "repo_fast_patch": [
+                [
+                    "hephaestus",
+                    {
+                        "used": 2,
+                        "input_tokens": 15_000,
+                        "output_tokens": 2_000,
+                        "reasoning_tokens": 0,
+                        "cache_read_tokens": 5_000,
+                        "cache_write_tokens": 0,
+                    },
+                ]
+            ]
+        },
+        reward_by_workflow={"pstack_bugfix": "1", "repo_fast_patch": "0"},
+        trace_events=[
+            {
+                "seq": 1,
+                "stage": "craft",
+                "event_type": "craft.verify_recorded",
+                "actor": "argus",
+                "created_at": "2026-11-29T00:00:00Z",
+                "summary": {"node": "verify_surface", "passed": True},
+            }
+        ],
+    )
+    options = EvalRunOptions(
+        output_dir=out_dir,
+        source_root=source_root,
+        providers_file=providers_file,
+        pricing_by_model={
+            "demo-flash": ModelPricing(
+                input_per_1m=0.80, output_per_1m=2.70, cached_input_per_1m=0.10, currency="CNY"
+            )
+        },
+    )
+    evaluator = DockerWorkflowEvaluator(options, cli=DockerCli(runner=runner))
+    tasks = discover_tasks(tasks_root)
+    arms = [
+        WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix", provider="acme"),
+        WorkflowArmSpec(label="repo_fast_patch", workflow="repo_fast_patch", provider="acme"),
+    ]
+
+    results = asyncio.run(evaluator.run_matrix(tasks, arms, concurrency=1))
+    by_arm = {r.arm: r for r in results}
+    assert by_arm["pstack_bugfix"].resolved is True
+    assert by_arm["pstack_bugfix"].model == "demo-flash"
+    assert by_arm["pstack_bugfix"].estimated_cost is not None
+    assert by_arm["repo_fast_patch"].token_usage["total_tokens"] == 22_000
+
+    env_text = (Path(by_arm["pstack_bugfix"].artifact_dir) / "envelope.json").read_text()
+    assert "super-secret-key-99999" not in env_text
+
+    # Resume reuses cache when fingerprint matches.
+    calls_before = len(runner.calls)
+    asyncio.run(evaluator.run_matrix(tasks, arms, concurrency=1))
+    assert len(runner.calls) == calls_before
+
+    # Changing model invalidates fingerprint and triggers re-execution.
+    changed_arms = [
+        WorkflowArmSpec(
+            label="pstack_bugfix",
+            workflow="pstack_bugfix",
+            provider="acme",
+            model="demo-coder",
+        )
+    ]
+    asyncio.run(evaluator.run_matrix(tasks, changed_arms, concurrency=1))
+    assert len(runner.calls) > calls_before
+
+    json_path, md_path, scorecard = write_scorecard_artifacts(
+        out_dir,
+        results,
+        arm_order=["pstack_bugfix", "repo_fast_patch"],
+        task_order=["bug_1"],
+    )
+    assert json_path.is_file() and md_path.is_file()
+    md = render_scorecard_markdown(scorecard)
+    assert "Avg Verifier (s)" in md
+    assert "## Head-to-Head (`pstack_bugfix` vs `repo_fast_patch`)" in md
+
+
+def test_agent_timeout_terminates_pgid_skips_verifier_and_stays_timeout(tmp_path: Path) -> None:
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "slow_bug")
+    source_root = _make_source_checkout(tmp_path)
+
+    runner = _FakeDockerRunner(
+        envelope_by_workflow={"pstack_bugfix": {"run_id": "", "status": "failed"}},
+        reward_by_workflow={"pstack_bugfix": "1"},
+        timeout_workflows={"pstack_bugfix"},
+    )
+    evaluator = DockerWorkflowEvaluator(
+        EvalRunOptions(output_dir=tmp_path / "out", source_root=source_root),
+        cli=DockerCli(runner=runner),
+    )
+    result = asyncio.run(
+        evaluator.run_trial(
+            DockerBenchmarkTask.from_dir(tasks_root / "slow_bug"),
+            WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix"),
+        )
+    )
+    assert result.resolved is False
+    assert result.status == "timeout"
+    assert result.failure_category == "timeout"
+    assert any("TERMINATED_NO_PGID" in c[-1] for c in runner.calls if c[1] == "exec")
+    assert not any("bash /tests/test.sh" in c[-1] for c in runner.calls if c[1] == "exec")
+
+
+def test_missing_reward_and_verifier_timeout_classified_separately(tmp_path: Path) -> None:
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "broken_verifier")
+    source_root = _make_source_checkout(tmp_path)
+
+    runner_missing = _FakeDockerRunner(
+        envelope_by_workflow={"pstack_bugfix": {"run_id": "r1", "status": "completed"}},
+        reward_by_workflow={"pstack_bugfix": None},
+    )
+    ev1 = DockerWorkflowEvaluator(
+        EvalRunOptions(output_dir=tmp_path / "out1", source_root=source_root),
+        cli=DockerCli(runner=runner_missing),
+    )
+    res1 = asyncio.run(
+        ev1.run_trial(
+            DockerBenchmarkTask.from_dir(tasks_root / "broken_verifier"),
+            WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix"),
+        )
+    )
+    assert res1.resolved is False
+    assert res1.reward is None
+    assert res1.failure_category == "verifier_error"
+
+    runner_timeout = _FakeDockerRunner(
+        envelope_by_workflow={"pstack_bugfix": {"run_id": "r2", "status": "completed"}},
+        reward_by_workflow={"pstack_bugfix": "1"},
+        verifier_timeout_workflows={"pstack_bugfix"},
+    )
+    ev2 = DockerWorkflowEvaluator(
+        EvalRunOptions(output_dir=tmp_path / "out2", source_root=source_root),
+        cli=DockerCli(runner=runner_timeout),
+    )
+    res2 = asyncio.run(
+        ev2.run_trial(
+            DockerBenchmarkTask.from_dir(tasks_root / "broken_verifier"),
+            WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix"),
+        )
+    )
+    assert res2.resolved is False
+    assert res2.failure_category == "verifier_timeout"
+
+    sc = summarize_scorecard([res1, res2])
+    assert sc["arm_summaries"]["pstack_bugfix"]["valid_trials"] == 0
+    assert sc["arm_summaries"]["pstack_bugfix"]["infra_or_verifier_errors"] == 2
+
+
+def test_container_create_cleans_up_on_cancellation_and_slug_collision_rejected(
+    tmp_path: Path,
+) -> None:
+    runner = _FakeDockerRunner(
+        envelope_by_workflow={},
+        reward_by_workflow={},
+        fail_ready_probe=True,
+    )
+    with pytest.raises(RuntimeError, match="did not become ready"):
+        asyncio.run(
+            DockerWorkflowContainer.create(
+                image="example:latest",
+                cli=DockerCli(runner=runner),
+                ready_timeout_sec=0.05,
+            )
+        )
+    assert any(c[1] == "rm" and c[2] == "-f" for c in runner.calls)
+
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "t1")
+    ev = DockerWorkflowEvaluator(
+        EvalRunOptions(output_dir=tmp_path / "out", source_root=_make_source_checkout(tmp_path)),
+        cli=DockerCli(runner=runner),
+    )
+    with pytest.raises(ValueError, match="artifact directory collision"):
+        asyncio.run(
+            ev.run_matrix(
+                discover_tasks(tasks_root),
+                [
+                    WorkflowArmSpec(label="a/b", workflow="pstack_bugfix"),
+                    WorkflowArmSpec(label="a-b", workflow="repo_fast_patch"),
+                ],
+            )
+        )
+
+
+def test_load_pricing_and_cli_arm_arg_dry_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        """
+pools:
+  acme:
+    currency: CNY
+    pricing:
+      demo-flash:
+        currency: CNY
+        input_per_1m: "0.80"
+        output_per_1m: "2.70"
+        cached_input_per_1m: "0.10"
+        cache_write_per_1m: "1.25"
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    pricing = load_key_ledger_pricing(cfg)
+    assert pricing["demo-flash"].estimate(
+        {"input_tokens": 1_000_000, "output_tokens": 500_000, "cache_read_tokens": 2_000_000}
+    ) == pytest.approx(2.35)
+
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "t1", category="debugging")
+    rc = main(
+        [
+            "--tasks-root",
+            str(tasks_root),
+            "--arm",
+            "pstack_bugfix",
+            "--arm",
+            "arena=pstack_arena",
+            "--arm-arg",
+            "arena:--thinking medium",
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["arms"][1]["extra_cli_args"] == ["--thinking", "medium"]
+
+    cmd = build_session_start_command(
+        olympus_bin="/opt/olympus/venv/bin/olympus",
+        workspace="/app",
+        state_dir="/tmp/state",
+        arm=WorkflowArmSpec(
+            label="arena", workflow="pstack_arena", extra_cli_args=("--thinking", "low")
+        ),
+    )
+    assert "--thinking low" in cmd
+
+    sample = [
+        TrialResult(
+            task_id="t1",
+            category="debugging",
+            arm="pstack_bugfix",
+            workflow="pstack_bugfix",
+            model="m",
+            image="img",
+            resolved=True,
+            reward=1.0,
+            status="completed",
+            failure_category="passed",
+            run_id="r1",
+            setup_duration_sec=5.0,
+            agent_duration_sec=30.0,
+            verifier_duration_sec=4.0,
+            total_duration_sec=39.0,
+            token_usage={
+                **zero_token_usage(),
+                "total_tokens": 1000,
+                "input_tokens": 800,
+                "output_tokens": 200,
+            },
+            estimated_cost=0.01,
+            cost_currency="CNY",
+            patch_lines=10,
+            patch_files=["a.py"],
+            node_trace=[],
+            last_node="verify_surface",
+            failure_excerpt="",
+            verifier_tail="",
+            artifact_dir="/tmp/t1",
+        )
+    ]
+    assert summarize_scorecard(sample)["arm_summaries"]["pstack_bugfix"]["resolve_rate"] == 1.0
+
+
+def test_real_posix_sh_terminate_pgid_kills_process_group(tmp_path: Path) -> None:
+    pgid_file = tmp_path / "agent.pgid"
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c", f'printf "%s\\n" "$$" > {pgid_file}; sleep 30 & wait'],
+        start_new_session=True,
+    )
+    try:
+        for _ in range(40):
+            if pgid_file.is_file() and pgid_file.read_text().strip():
+                break
+            subprocess.run(["sleep", "0.05"], check=False)
+        term_cmd = build_terminate_pgid_command(str(pgid_file))
+        res = subprocess.run(["/bin/sh", "-c", term_cmd], capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+        assert "TERMINATED" in res.stdout
+        assert proc.wait(timeout=3) != 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3)
+
+
+def test_fingerprint_is_deterministic_across_instances_and_sensitive_to_configs(
+    tmp_path: Path,
+) -> None:
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "t1")
+    source_root = _make_source_checkout(tmp_path)
+    providers = tmp_path / "providers.json"
+    providers.write_text(
+        json.dumps({"providers": [{"id": "acme", "default": True, "default_model": "m1"}]}),
+        encoding="utf-8",
+    )
+    hc_file = tmp_path / "hc.json"
+    hc_file.write_text(json.dumps({"metric_command": "echo 1"}), encoding="utf-8")
+
+    task = DockerBenchmarkTask.from_dir(tasks_root / "t1")
+    arm = WorkflowArmSpec(
+        label="hill", workflow="pstack_hillclimb", provider="acme", hillclimb_config=str(hc_file)
+    )
+    opts = EvalRunOptions(
+        output_dir=tmp_path / "out", source_root=source_root, providers_file=providers
+    )
+
+    ev1 = DockerWorkflowEvaluator(opts)
+    _, src1 = ev1._ensure_source_archive()
+    fp1 = ev1._trial_fingerprint(task, arm, source_digest=src1, image="img:1")
+
+    ev2 = DockerWorkflowEvaluator(opts)
+    _, src2 = ev2._ensure_source_archive()
+    fp2 = ev2._trial_fingerprint(task, arm, source_digest=src2, image="img:1")
+    assert src1 == src2
+    assert fp1 == fp2
+
+    providers.write_text(
+        json.dumps({"providers": [{"id": "acme", "default": True, "default_model": "m2"}]}),
+        encoding="utf-8",
+    )
+    fp_model_changed = ev2._trial_fingerprint(task, arm, source_digest=src2, image="img:1")
+    assert fp_model_changed != fp1
+
+    hc_file.write_text(json.dumps({"metric_command": "echo 2"}), encoding="utf-8")
+    fp_hc_changed = ev2._trial_fingerprint(task, arm, source_digest=src2, image="img:1")
+    assert fp_hc_changed != fp_model_changed
+
+
+def test_create_waits_for_docker_run_before_rm_on_cancellation() -> None:
+    import threading
+
+    run_started = threading.Event()
+    allow_run_finish = threading.Event()
+    order: list[str] = []
+
+    def runner(
+        argv: list[str],
+        *,
+        input: Any = None,
+        capture_output: bool = True,
+        text: bool = True,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        sub = argv[1]
+        if sub == "run":
+            run_started.set()
+            allow_run_finish.wait(timeout=5)
+            order.append("run_finished")
+            return subprocess.CompletedProcess(argv, 0, stdout="cid\n", stderr="")
+        if sub == "rm":
+            order.append("rm_finished")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    async def _scenario() -> None:
+        create_task = asyncio.create_task(
+            DockerWorkflowContainer.create(image="img:1", cli=DockerCli(runner=runner))
+        )
+        await asyncio.to_thread(run_started.wait, 2)
+        create_task.cancel()
+        await asyncio.sleep(0.05)
+        allow_run_finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await create_task
+
+    asyncio.run(_scenario())
+    assert order == ["run_finished", "rm_finished"]
+
+
+def test_redacts_access_token_in_structure_and_password_in_patch_and_preserves_telemetry(
+    tmp_path: Path,
+) -> None:
+    redacted_obj = _redact_structure(
+        {
+            "access_token": "tok_live_secret",
+            "token_usage": {"input_tokens": 100, "total_tokens": 142},
+            "nested": [{"auth_token": "another_secret"}],
+        }
+    )
+    assert redacted_obj["access_token"] == "<REDACTED>"
+    assert redacted_obj["nested"][0]["auth_token"] == "<REDACTED>"
+    assert redacted_obj["token_usage"]["total_tokens"] == 142
+
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "t1")
+    source_root = _make_source_checkout(tmp_path)
+
+    class _PostFailRunner(_FakeDockerRunner):
+        def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "exec" and "/logs/verifier/reward.txt" in argv[-1]:
+                raise RuntimeError("reward exec dropped")
+            return super().__call__(argv, **kwargs)
+
+    runner = _PostFailRunner(
+        envelope_by_workflow={
+            "pstack_bugfix": {
+                "run_id": "r1",
+                "status": "completed",
+                "token_usage": {"llm_calls": 1, "input_tokens": 30, "output_tokens": 12},
+            }
+        },
+        reward_by_workflow={"pstack_bugfix": "0"},
+        patch_by_workflow={
+            "pstack_bugfix": "diff --git a/a.py b/a.py\n+password=my_secret_pw\n",
+        },
+    )
+    ev = DockerWorkflowEvaluator(
+        EvalRunOptions(output_dir=tmp_path / "out", source_root=source_root),
+        cli=DockerCli(runner=runner),
+    )
+    res = asyncio.run(
+        ev.run_trial(
+            DockerBenchmarkTask.from_dir(tasks_root / "t1"),
+            WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix"),
+        )
+    )
+    assert res.failure_category == "infra_error"
+    assert res.token_usage["total_tokens"] == 42
+    assert "AssertionError" in res.verifier_tail
+    assert "credentials_redacted" in res.patch_status
+    saved_patch = (Path(res.artifact_dir) / "final.patch").read_text(encoding="utf-8")
+    assert "my_secret_pw" not in saved_patch
+
+
+def test_r3_edge_cases_quoted_secret_dash_fallback_and_cancel_before_start(
+    tmp_path: Path,
+) -> None:
+    quoted_patch = (
+        '+password="synthetic passphrase"\n'
+        '+# password="unclosed quote\n'
+        '+api_key=plain_next_line_secret\n'
+    )
+    redacted = _redact_text(quoted_patch)
+    assert "synthetic passphrase" not in redacted
+    assert 'password="<REDACTED>"' in redacted
+    assert "plain_next_line_secret" not in redacted
+    multiline_json = '{\n  "access_token":\n  "multiline_json_secret"\n}'
+    assert "multiline_json_secret" not in _redact_text(multiline_json)
+
+    # Dash fallback without python must still succeed even if killed child is a zombie.
+    pgid_file = tmp_path / "agent_dash.pgid"
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c", f'printf "%s\\n" "$$" > {pgid_file}; sleep 30 & wait'],
+        start_new_session=True,
+    )
+    try:
+        for _ in range(40):
+            if pgid_file.is_file() and pgid_file.read_text().strip():
+                break
+            subprocess.run(["sleep", "0.05"], check=False)
+        term_cmd = build_terminate_pgid_command(str(pgid_file)).replace(
+            "command -v python3 || command -v python", "false"
+        )
+        res = subprocess.run(["/bin/sh", "-c", term_cmd], capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+        assert "TERMINATED" in res.stdout
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=3)
+
+    # Cancelling create() immediately (before docker run starts) must not hang or call rm.
+    seen_calls: list[list[str]] = []
+
+    def _dummy_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    async def _cancel_immediately() -> None:
+        task = asyncio.create_task(
+            DockerWorkflowContainer.create(image="img:1", cli=DockerCli(runner=_dummy_runner))
+        )
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+
+    asyncio.run(_cancel_immediately())
+    assert seen_calls == []
