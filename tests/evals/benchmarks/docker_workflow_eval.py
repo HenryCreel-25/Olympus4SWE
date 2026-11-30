@@ -23,6 +23,7 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
 import statistics
 import subprocess
 import tempfile
@@ -88,6 +89,7 @@ _KV_SECRET_RE = re.compile(
     r"[ \t]*[:=][ \t]*)(?:\"([^\"\r\n]+)\"|'([^'\r\n]+)'|([^\s'\",}]+))"
 )
 _PROVIDER_TOKEN_RE = re.compile(r"\b(?:sk-[a-zA-Z0-9_-]{12,}|ghp_[a-zA-Z0-9]{20,})\b")
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@\"']+:[^/\s@\"']+@)")
 _RETRYABLE_CATEGORIES = frozenset({"infra_error", "verifier_error", "verifier_timeout"})
 
 
@@ -159,6 +161,7 @@ def _redact_text(text: str, secrets: Sequence[str] = ()) -> str:
     for secret in secrets:
         if secret and len(secret) >= 6:
             redacted = redacted.replace(secret, "<REDACTED>")
+    redacted = _URL_USERINFO_RE.sub(r"\1<REDACTED>@", redacted)
     redacted = _JSON_SECRET_RE.sub(r"\1<REDACTED>\3", redacted)
     redacted = _BEARER_SECRET_RE.sub(r"\1<REDACTED>", redacted)
     redacted = _KV_SECRET_RE.sub(_replace_kv_secret, redacted)
@@ -200,6 +203,7 @@ def _contains_credentials(text: str, secrets: Sequence[str] = ()) -> bool:
         or _BEARER_SECRET_RE.search(text)
         or _KV_SECRET_RE.search(text)
         or _PROVIDER_TOKEN_RE.search(text)
+        or _URL_USERINFO_RE.search(text)
     )
 
 
@@ -285,6 +289,34 @@ def _hillclimb_content_digest(task: DockerBenchmarkTask, arm: WorkflowArmSpec) -
     if "hillclimb" in arm.workflow and task.hillclimb_config_path is not None:
         return _file_sha256(task.hillclimb_config_path)
     return ""
+
+
+def _uv_python_dir_has_313(py_dir: Path) -> bool:
+    if not py_dir.is_dir():
+        return False
+    for child in py_dir.iterdir():
+        if child.name.startswith("cpython-3.13"):
+            with suppress(OSError):
+                if (child / "bin" / "python3").exists() or (child / "bin" / "python3.13").exists():
+                    return True
+    return False
+
+
+def _arm_uses_opencode(arm: WorkflowArmSpec) -> bool:
+    for drv in (arm.stage_driver, arm.worker_driver, arm.reviewer_driver):
+        if (drv or "").strip().lower().startswith("opencode"):
+            return True
+    driver_flags = {"--stage-driver", "--worker-driver", "--reviewer-driver"}
+    extras = arm.extra_cli_args
+    for idx, token in enumerate(extras):
+        if token in driver_flags and idx + 1 < len(extras):
+            if extras[idx + 1].strip().lower().startswith("opencode"):
+                return True
+        elif "=" in token:
+            flag, val = token.split("=", 1)
+            if flag in driver_flags and val.strip().lower().startswith("opencode"):
+                return True
+    return False
 
 
 def _task_content_digest(task: DockerBenchmarkTask) -> str:
@@ -437,6 +469,9 @@ class WorkflowArmSpec:
         default_provider: str | None = None,
         default_model: str | None = None,
         default_base_url: str | None = None,
+        default_stage_driver: str | None = None,
+        default_worker_driver: str | None = None,
+        default_reviewer_driver: str | None = None,
         default_hillclimb_config: str | None = None,
         extra_cli_args: Sequence[str] = (),
     ) -> WorkflowArmSpec:
@@ -466,6 +501,9 @@ class WorkflowArmSpec:
             provider=default_provider,
             model=model,
             base_url=default_base_url,
+            stage_driver=default_stage_driver,
+            worker_driver=default_worker_driver,
+            reviewer_driver=default_reviewer_driver,
             hillclimb_config=default_hillclimb_config if "hillclimb" in workflow else None,
             extra_cli_args=tuple(extra_cli_args),
         )
@@ -480,6 +518,9 @@ class EvalRunOptions:
     providers_file: Path | None = None
     network: str = "host"
     uv_cache_dir: Path | None = None
+    uv_python_dir: Path | None = None
+    forward_host_proxy: bool = True
+    opencode_bin: Path | None = None
     agent_timeout_override_sec: float | None = None
     verifier_timeout_override_sec: float | None = None
     setup_timeout_sec: float = 300.0
@@ -1427,9 +1468,12 @@ class DockerWorkflowEvaluator:
             shell="/bin/sh",
         )
         if outcome.exit_code != 0:
+            combined = "\n".join(
+                part for part in (outcome.stderr.strip(), outcome.stdout.strip()) if part
+            )
+            detail = _tail(_redact_text(combined, self._known_secrets)) or "(no output)"
             raise RuntimeError(
-                "failed to install olympus in container: "
-                f"{_tail(_redact_text(outcome.stderr or outcome.stdout, self._known_secrets))}"
+                f"failed to install olympus in container (exit={outcome.exit_code}): {detail}"
             )
         lines = [line.strip() for line in outcome.stdout.splitlines() if line.strip()]
         for line in reversed(lines):
@@ -1522,8 +1566,23 @@ class DockerWorkflowEvaluator:
             envs: dict[str, str] = {
                 "UV_LINK_MODE": "copy",
                 "OLYMPUS_NON_INTERACTIVE": "1",
-                **dict(self.options.extra_envs),
             }
+            if self.options.forward_host_proxy and self.options.network == "host":
+                explicit_lower = {k.lower() for k in self.options.extra_envs}
+                for proxy_key in (
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "NO_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "no_proxy",
+                ):
+                    if proxy_key.lower() in explicit_lower:
+                        continue
+                    proxy_val = os.environ.get(proxy_key)
+                    if proxy_val:
+                        envs[proxy_key] = proxy_val
+            envs.update(dict(self.options.extra_envs))
             if self.options.providers_file and self.options.providers_file.is_file():
                 mounts.append(
                     (
@@ -1538,6 +1597,19 @@ class DockerWorkflowEvaluator:
                     (self.options.uv_cache_dir.expanduser().resolve(), "/root/.cache/uv", False)
                 )
                 envs["UV_CACHE_DIR"] = "/root/.cache/uv"
+            if self.options.uv_python_dir and _uv_python_dir_has_313(
+                self.options.uv_python_dir.expanduser().resolve()
+            ):
+                py_dir = self.options.uv_python_dir.expanduser().resolve()
+                mounts.append((py_dir, str(py_dir), True))
+                envs["UV_PYTHON_INSTALL_DIR"] = str(py_dir)
+            if (
+                _arm_uses_opencode(arm)
+                and self.options.opencode_bin
+                and self.options.opencode_bin.is_file()
+            ):
+                opencode_host = self.options.opencode_bin.expanduser().resolve()
+                mounts.append((opencode_host, "/usr/local/bin/opencode", True))
 
             container = await DockerWorkflowContainer.create(
                 image=image,
@@ -2219,6 +2291,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--provider", default=None, help="Olympus --provider override.")
     parser.add_argument("--model", default=None, help="Olympus --model override.")
     parser.add_argument("--base-url", default=None, help="Olympus --base-url override.")
+    parser.add_argument("--stage-driver", default=None, help="Olympus --stage-driver override.")
+    parser.add_argument("--worker-driver", default=None, help="Olympus --worker-driver override.")
+    parser.add_argument(
+        "--reviewer-driver", default=None, help="Olympus --reviewer-driver override."
+    )
     parser.add_argument(
         "--providers-file",
         type=Path,
@@ -2236,15 +2313,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Docker network mode (default: host for local key-ledger proxy access).",
     )
     parser.add_argument(
+        "--no-forward-proxy",
+        action="store_true",
+        help="Do not forward host HTTP/HTTPS/NO_PROXY env vars into host-network containers.",
+    )
+    parser.add_argument(
         "--uv-cache-dir",
         type=Path,
         default=Path.home() / ".cache" / "uv",
         help="Host uv cache directory mounted into containers to speed up installation.",
     )
     parser.add_argument(
+        "--uv-python-dir",
+        type=Path,
+        default=Path.home() / ".local" / "share" / "uv" / "python",
+        help="Host uv Python install directory mounted read-only into containers.",
+    )
+    parser.add_argument(
         "--no-uv-cache",
         action="store_true",
-        help="Disable mounting host uv cache into containers.",
+        help="Disable mounting host uv cache and Python dir into containers.",
+    )
+    parser.add_argument(
+        "--opencode-bin",
+        type=Path,
+        default=None,
+        help="Host opencode binary mounted into containers when using an opencode driver.",
     )
     parser.add_argument(
         "--agent-timeout",
@@ -2313,6 +2407,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             default_provider=args.provider,
             default_model=args.model,
             default_base_url=args.base_url,
+            default_stage_driver=args.stage_driver,
+            default_worker_driver=args.worker_driver,
+            default_reviewer_driver=args.reviewer_driver,
             default_hillclimb_config=args.hillclimb_config,
         )
         extras = tuple(per_arm_args.get(parsed.label, ()))
@@ -2350,11 +2447,32 @@ def main(argv: Sequence[str] | None = None) -> int:
             else None
         )
     )
+    uv_python_dir = (
+        None
+        if args.no_uv_cache
+        else (
+            args.uv_python_dir.expanduser().resolve()
+            if args.uv_python_dir and args.uv_python_dir.expanduser().is_dir()
+            else None
+        )
+    )
+    opencode_raw = args.opencode_bin
+    if opencode_raw is None:
+        discovered = shutil.which("opencode")
+        opencode_raw = Path(discovered) if discovered else None
+    opencode_bin = (
+        opencode_raw.expanduser().resolve()
+        if opencode_raw and opencode_raw.expanduser().is_file()
+        else None
+    )
     options = EvalRunOptions(
         output_dir=args.output_dir.expanduser().resolve(),
         providers_file=providers_file,
         network=args.network,
         uv_cache_dir=uv_cache_dir,
+        uv_python_dir=uv_python_dir,
+        forward_host_proxy=not args.no_forward_proxy,
+        opencode_bin=opencode_bin,
         agent_timeout_override_sec=args.agent_timeout,
         verifier_timeout_override_sec=args.verifier_timeout,
         resume=not args.no_resume,
