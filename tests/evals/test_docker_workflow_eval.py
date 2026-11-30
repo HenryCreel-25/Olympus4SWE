@@ -137,6 +137,10 @@ class _FakeDockerRunner:
             if cmd == "true":
                 code = 1 if self.fail_ready_probe else 0
                 return subprocess.CompletedProcess(argv, code, stdout="", stderr="")
+            if "# OLYMPUS_PI_PROVISION" in cmd:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout="OLYMPUS_PI_BIN=/tmp/olympus-pi/bin/pi\n", stderr=""
+                )
             if "tar -xzf" in cmd:
                 return subprocess.CompletedProcess(
                     argv, 0, stdout="/opt/olympus/venv/bin/olympus\n", stderr=""
@@ -169,6 +173,10 @@ class _FakeDockerRunner:
             if "# OLYMPUS_NODE_TRACE" in cmd:
                 return subprocess.CompletedProcess(
                     argv, 0, stdout=json.dumps(self.trace_events), stderr=""
+                )
+            if "# OLYMPUS_DRIVERS_USED" in cmd:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=json.dumps(["pi"]), stderr=""
                 )
             if "# OLYMPUS_PATCH_CAPTURE" in cmd:
                 patch = self.patch_by_workflow.get(
@@ -969,7 +977,9 @@ def test_proxy_forwarding_uv_python_mount_and_opencode_driver_wiring(
     ]
     assert len(verifier_calls) == 1
     assert "unset HTTP_PROXY HTTPS_PROXY ALL_PROXY" in verifier_calls[0]
-    install_calls = [c[-1] for c in runner.calls if c[1] == "exec" and "tar -xzf" in c[-1]]
+    install_calls = [
+        c[-1] for c in runner.calls if c[1] == "exec" and "/tmp/olympus-src" in c[-1]
+    ]
     assert len(install_calls) == 1
     assert "/opt/olympus-host-bin/uv --version >/dev/null 2>&1" in install_calls[0]
 
@@ -1036,7 +1046,7 @@ def test_proxy_forwarding_uv_python_mount_and_opencode_driver_wiring(
             "--arm",
             "pstack_bugfix",
             "--stage-driver",
-            "native",
+            "pi",
             "--worker-driver",
             "opencode@demo/free-model",
             "--reviewer-driver",
@@ -1048,6 +1058,452 @@ def test_proxy_forwarding_uv_python_mount_and_opencode_driver_wiring(
     )
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["arms"][0]["stage_driver"] == "native"
+    assert payload["arms"][0]["stage_driver"] == "pi"
     assert payload["arms"][0]["worker_driver"] == "opencode@demo/free-model"
     assert payload["arms"][0]["reviewer_driver"] == "opencode@demo/free-model"
+
+
+def test_host_pi_mount_provisioning_fingerprint_and_drivers_used(tmp_path: Path) -> None:
+    import sqlite3
+
+    from tests.evals.benchmarks.docker_workflow_eval import (
+        DEFAULT_HOST_NODE_BIN_DIR_CONTAINER_PATH,
+        DEFAULT_HOST_PI_BIN_DIR_CONTAINER_PATH,
+        DEFAULT_HOST_PI_INSTALL_DIR_CONTAINER_PATH,
+        HostPiLayout,
+        _arm_needs_pi,
+        build_drivers_used_command,
+        discover_host_pi_layout,
+        parse_drivers_used_stdout,
+    )
+
+    # 1. Reject "native" in WorkflowArmSpec everywhere.
+    with pytest.raises(ValueError, match="removed"):
+        WorkflowArmSpec(label="bad", workflow="pstack_bugfix", worker_driver="native")
+    with pytest.raises(ValueError, match="removed"):
+        WorkflowArmSpec(
+            label="bad2",
+            workflow="pstack_bugfix",
+            extra_cli_args=("--stage-driver=native@m",),
+        )
+    assert _arm_needs_pi(WorkflowArmSpec(label="a", workflow="pstack_bugfix")) is True
+    assert (
+        _arm_needs_pi(
+            WorkflowArmSpec(
+                label="oc",
+                workflow="pstack_bugfix",
+                stage_driver="opencode@demo/m",
+                worker_driver="opencode@demo/m",
+                reviewer_driver="opencode@demo/m",
+            )
+        )
+        is False
+    )
+
+    # 2. Discover managed host Pi layout without ever exposing ~/.pi/agent/auth.json.
+    fake_agent = tmp_path / "pi-home" / ".pi" / "agent"
+    (fake_agent / "bin").mkdir(parents=True)
+    (fake_agent / "install").mkdir(parents=True)
+    pi_exe = fake_agent / "bin" / "pi"
+    pi_exe.write_text("#!/bin/sh\necho 1.5.2\n", encoding="utf-8")
+    pi_exe.chmod(0o755)
+    (fake_agent / "install" / "current-version").write_text("1.5.2\n", encoding="utf-8")
+    (fake_agent / "auth.json").write_text('{"secret": "never-mount"}', encoding="utf-8")
+    node_dir = tmp_path / "node-v24" / "bin"
+    node_dir.mkdir(parents=True)
+    node_exe = node_dir / "node"
+    node_exe.write_text("#!/bin/sh\necho v24.18.0\n", encoding="utf-8")
+    node_exe.chmod(0o755)
+
+    layout = discover_host_pi_layout(pi_bin=pi_exe, node_bin=node_exe)
+    assert layout == HostPiLayout(
+        pi_bin_dir=pi_exe.parent.resolve(),
+        pi_exec_name="pi",
+        node_bin_dir=node_dir.resolve(),
+        pi_install_dir=(fake_agent / "install").resolve(),
+    )
+
+    # 3. Verify read-only host Pi mounts, OLYMPUS_PI_BIN injection, and fingerprint sensitivity.
+    src_root = tmp_path / "src"
+    (src_root / "src" / "olympus").mkdir(parents=True)
+    (src_root / "src" / "olympus" / "__init__.py").write_text("", encoding="utf-8")
+    (src_root / "pyproject.toml").write_text("[project]\nname='olympus4swe'\n", encoding="utf-8")
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "t1", category="debugging")
+    task = DockerBenchmarkTask.from_dir(tasks_root / "t1")
+    arm = WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix")
+
+    runner = _FakeDockerRunner(
+        envelope_by_workflow={"pstack_bugfix": {"status": "completed", "run_id": "r1"}},
+        reward_by_workflow={"pstack_bugfix": "1"},
+    )
+    opts_host_pi = EvalRunOptions(
+        output_dir=tmp_path / "out-pi",
+        source_root=src_root,
+        host_pi_layout=layout,
+        build_missing_images=False,
+    )
+    evaluator = DockerWorkflowEvaluator(opts_host_pi, cli=DockerCli(runner=runner))
+    res = asyncio.run(evaluator.run_trial(task, arm))
+    assert res.resolved is True
+    assert res.drivers_used == ["pi"]
+
+    run_argv = [c for c in runner.calls if c[1] == "run"][0]
+    joined_run = " ".join(run_argv)
+    assert f":{DEFAULT_HOST_PI_BIN_DIR_CONTAINER_PATH}:ro" in joined_run
+    assert f":{DEFAULT_HOST_PI_INSTALL_DIR_CONTAINER_PATH}:ro" in joined_run
+    assert f":{DEFAULT_HOST_NODE_BIN_DIR_CONTAINER_PATH}:ro" in joined_run
+    assert "auth.json" not in joined_run
+
+    exec_cmds = [c[-1] for c in runner.calls if c[1] == "exec"]
+    pi_prov = [cmd for cmd in exec_cmds if "# OLYMPUS_PI_PROVISION" in cmd]
+    assert len(pi_prov) == 1
+    assert "node --version" in pi_prov[0]
+    assert f"{DEFAULT_HOST_PI_BIN_DIR_CONTAINER_PATH}/pi" in pi_prov[0]
+    session_cmds = [cmd for cmd in exec_cmds if " session start " in cmd]
+    assert len(session_cmds) == 1
+    assert "OLYMPUS_PI_BIN=/tmp/olympus-pi/bin/pi" in session_cmds[0]
+
+    # Toggling --no-host-pi or bumping host Pi version changes fingerprint.
+    fp_with_host = evaluator._trial_fingerprint(task, arm, source_digest="abc", image="img:1")
+    opts_no_host = EvalRunOptions(
+        output_dir=tmp_path / "out-no-pi",
+        source_root=src_root,
+        host_pi_layout=None,
+        build_missing_images=False,
+    )
+    fp_no_host = DockerWorkflowEvaluator(opts_no_host)._trial_fingerprint(
+        task, arm, source_digest="abc", image="img:1"
+    )
+    assert fp_with_host != fp_no_host
+
+    (fake_agent / "install" / "current-version").write_text("1.6.0\n", encoding="utf-8")
+    fp_bumped = evaluator._trial_fingerprint(task, arm, source_digest="abc", image="img:1")
+    assert fp_bumped != fp_with_host
+
+    # 4. Real SQLite drivers_used extraction ignores unsettled reservations & unexecuted
+    # dispatches, while counting settled OpenCode reservations and executed Pi turns.
+    db_file = tmp_path / "olympus.db"
+    conn = sqlite3.connect(db_file)
+    conn.execute(
+        "CREATE TABLE events (event_seq INTEGER, run_id TEXT, event_type TEXT, "
+        "actor TEXT, payload_json TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (1, "r1", "craft.role_dispatched", "craft:builder", json.dumps({"driver_spec": "pi@m"})),
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (2, "r1", "budget.reserved", "hephaestus:T1", json.dumps({"purpose": "opencode_step_1"})),
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (3, "r1", "budget.settled", "craft:builder", json.dumps({"purpose": "pi_step_1"})),
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (4, "r-unexec", "craft.role_dispatched", "craft:b", json.dumps({"driver_spec": "pi@m"})),
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (5, "r-oc", "budget.reserved", "hephaestus:T1", json.dumps({"purpose": "opencode_step_1"})),
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (6, "r-oc", "budget.settled", "hephaestus:T1", json.dumps({"used": 1})),
+    )
+    # Released Pi reservation followed by settled OpenCode on same actor -> only opencode.
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (7, "r-rel", "budget.reserved", "hephaestus:T1", json.dumps({"purpose": "pi_step_1"})),
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (8, "r-rel", "budget.released", "hephaestus:T1", json.dumps({})),
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (
+            9,
+            "r-rel",
+            "budget.reserved",
+            "hephaestus:T1",
+            json.dumps({"purpose": "opencode_step_1"}),
+        ),
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (10, "r-rel", "budget.settled", "hephaestus:T1", json.dumps({"used": 1})),
+    )
+    # Unrelated actor settling does not attribute an unexecuted Pi dispatch on another actor.
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (
+            11,
+            "r-other-actor",
+            "craft.role_dispatched",
+            "craft:b",
+            json.dumps({"driver_spec": "pi"}),
+        ),
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+        (12, "r-other-actor", "budget.settled", "align:proposer", json.dumps({"used": 1})),
+    )
+    conn.commit()
+    conn.close()
+    for rid, expected in (
+        ("r1", ["pi"]),
+        ("r-unexec", []),
+        ("r-oc", ["opencode"]),
+        ("r-rel", ["opencode"]),
+        ("r-other-actor", []),
+    ):
+        proc = subprocess.run(
+            ["/bin/sh", "-c", build_drivers_used_command(str(db_file), rid)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert parse_drivers_used_stdout(proc.stdout) == expected
+
+    scorecard = summarize_scorecard([res], arm_order=["pstack_bugfix"], task_order=["t1"])
+    assert scorecard["arm_summaries"]["pstack_bugfix"]["drivers_used"] == ["pi"]
+    md = render_scorecard_markdown(scorecard)
+    assert "| Drivers |" in md
+    assert "| `pi` |" in md
+
+
+def test_codex_r1_pi_hardening_boundaries_probe_proxy_and_auto_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.evals.benchmarks.docker_workflow_eval import (
+        HostPiLayout,
+        _arm_needs_pi,
+        _arm_requires_pi,
+        discover_host_pi_layout,
+    )
+
+    # 1. Secret boundary: pi or node directly inside a dir with auth.json is never mounted.
+    secret_dir = tmp_path / "agent-root"
+    secret_dir.mkdir()
+    (secret_dir / "auth.json").write_text('{"k":"v"}', encoding="utf-8")
+    unsafe_pi = secret_dir / "pi"
+    unsafe_pi.write_text("#!/bin/sh\necho 1.0\n", encoding="utf-8")
+    unsafe_pi.chmod(0o755)
+    safe_node_dir = tmp_path / "safe-node" / "bin"
+    safe_node_dir.mkdir(parents=True)
+    safe_node = safe_node_dir / "node"
+    safe_node.write_text("#!/bin/sh\necho v24\n", encoding="utf-8")
+    safe_node.chmod(0o755)
+    assert discover_host_pi_layout(pi_bin=unsafe_pi, node_bin=safe_node) is None
+    # Ancestor directory enclosing agent/auth.json + agent/sessions/ is also rejected.
+    nested_root = tmp_path / "dot-pi"
+    (nested_root / "agent" / "sessions").mkdir(parents=True)
+    (nested_root / "agent" / "auth.json").write_text('{"k":"v"}', encoding="utf-8")
+    nested_pi = nested_root / "pi"
+    nested_pi.write_text("#!/bin/sh\necho 1.0\n", encoding="utf-8")
+    nested_pi.chmod(0o755)
+    assert discover_host_pi_layout(pi_bin=nested_pi, node_bin=safe_node) is None
+    # Credentials inside releases/ are also caught (not skipped).
+    rel_root = tmp_path / "rel-pi"
+    (rel_root / "releases").mkdir(parents=True)
+    (rel_root / "releases" / "auth.json").write_text('{"k":"v"}', encoding="utf-8")
+    rel_pi = rel_root / "pi"
+    rel_pi.write_text("#!/bin/sh\necho 1.0\n", encoding="utf-8")
+    rel_pi.chmod(0o755)
+    assert discover_host_pi_layout(pi_bin=rel_pi, node_bin=safe_node) is None
+
+    # 2. OLYMPUS_ROLE_DRIVERS normalization + OLYMPUS_WORKER_DRIVER=pi parity.
+    oc_arm = WorkflowArmSpec(
+        label="oc-only",
+        workflow="pstack_bugfix",
+        stage_driver="opencode@demo/m",
+        worker_driver="opencode@demo/m",
+        reviewer_driver="opencode@demo/m",
+    )
+    role_env = {"OLYMPUS_ROLE_DRIVERS": '{"builder": "pi"}'}
+    assert _arm_needs_pi(oc_arm) is False
+    assert _arm_needs_pi(oc_arm, role_env) is True
+    assert _arm_requires_pi(oc_arm, role_env) is True
+    overridden_role_env = {"OLYMPUS_ROLE_DRIVERS": '{"builder": "pi", " BUILDER ": "opencode"}'}
+    assert _arm_requires_pi(oc_arm, overridden_role_env) is False
+    assert _arm_needs_pi(oc_arm, overridden_role_env) is False
+    assert _arm_requires_pi(
+        WorkflowArmSpec(label="auto-arm", workflow="pstack_bugfix"),
+        {"OLYMPUS_WORKER_DRIVER": "pi"},
+    ) is True
+
+    # 3. Uppercase-only NO_PROXY propagates identically to NO_PROXY & no_proxy + affects fp.
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("NO_PROXY", "corp.internal")
+    monkeypatch.delenv("no_proxy", raising=False)
+    src_root = tmp_path / "src"
+    (src_root / "src" / "olympus").mkdir(parents=True)
+    (src_root / "src" / "olympus" / "__init__.py").write_text("", encoding="utf-8")
+    (src_root / "pyproject.toml").write_text("[project]\nname='olympus4swe'\n", encoding="utf-8")
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "t1", category="debugging")
+    task = DockerBenchmarkTask.from_dir(tasks_root / "t1")
+    arm = WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix")
+
+    ev_proxy_a = DockerWorkflowEvaluator(
+        EvalRunOptions(output_dir=tmp_path / "o1", source_root=src_root, forward_host_proxy=True)
+    )
+    resolved_proxy = ev_proxy_a._resolved_proxy_envs()
+    assert resolved_proxy["NO_PROXY"] == "corp.internal,127.0.0.1,localhost"
+    assert resolved_proxy["no_proxy"] == "corp.internal,127.0.0.1,localhost"
+
+    fp_a = ev_proxy_a._trial_fingerprint(task, arm, source_digest="s1", image="img:1")
+    monkeypatch.setenv("NO_PROXY", "other.internal")
+    fp_b = ev_proxy_a._trial_fingerprint(task, arm, source_digest="s1", image="img:1")
+    assert fp_a != fp_b
+
+    ev_no_proxy = DockerWorkflowEvaluator(
+        EvalRunOptions(output_dir=tmp_path / "o2", source_root=src_root, forward_host_proxy=False)
+    )
+    assert ev_no_proxy._trial_fingerprint(task, arm, source_digest="s1", image="img:1") != fp_b
+    # Explicit NO_PROXY in extra_envs still gets both cases + loopback entries.
+    ev_explicit_np = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "o-np",
+            source_root=src_root,
+            forward_host_proxy=True,
+            extra_envs={"NO_PROXY": "custom.local"},
+        )
+    )
+    np_resolved = ev_explicit_np._resolved_proxy_envs()
+    assert np_resolved["NO_PROXY"] == "custom.local,127.0.0.1,localhost"
+    assert np_resolved["no_proxy"] == "custom.local,127.0.0.1,localhost"
+    # With forward_host_proxy=False / bridge, explicit HTTP_PROXY + empty NO_PROXY adds loopback.
+    ev_bridge_np = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "o-bnp",
+            source_root=src_root,
+            network="bridge",
+            forward_host_proxy=False,
+            extra_envs={"HTTP_PROXY": "http://proxy:8080", "NO_PROXY": ""},
+        )
+    )
+    bnp = ev_bridge_np._resolved_proxy_envs()
+    assert bnp["NO_PROXY"] == "127.0.0.1,localhost"
+    assert bnp["no_proxy"] == "127.0.0.1,localhost"
+    ev_all_proxy = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "o-ap",
+            source_root=src_root,
+            network="bridge",
+            forward_host_proxy=False,
+            extra_envs={"ALL_PROXY": "socks5://proxy:1080", "NO_PROXY": ""},
+        )
+    )
+    ap_resolved = ev_all_proxy._resolved_proxy_envs()
+    assert ap_resolved["NO_PROXY"] == "127.0.0.1,localhost"
+    assert ap_resolved["no_proxy"] == "127.0.0.1,localhost"
+    # Swapping opencode_bin alters fingerprint.
+    oc_a = tmp_path / "oc-a"
+    oc_b = tmp_path / "oc-b"
+    oc_a.write_text("#!/bin/sh\n", encoding="utf-8")
+    oc_b.write_text("#!/bin/sh\n", encoding="utf-8")
+    ev_oca = DockerWorkflowEvaluator(
+        EvalRunOptions(output_dir=tmp_path / "oca", source_root=src_root, opencode_bin=oc_a)
+    )
+    ev_ocb = DockerWorkflowEvaluator(
+        EvalRunOptions(output_dir=tmp_path / "ocb", source_root=src_root, opencode_bin=oc_b)
+    )
+    assert (
+        ev_oca._trial_fingerprint(task, arm, source_digest="s1", image="img:1")
+        != ev_ocb._trial_fingerprint(task, arm, source_digest="s1", image="img:1")
+    )
+
+    # Host Pi/Node path change alters fingerprint.
+    dir_a = tmp_path / "pi-a" / "bin"
+    dir_b = tmp_path / "pi-b" / "bin"
+    dir_a.mkdir(parents=True)
+    dir_b.mkdir(parents=True)
+    ev_pa = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "o3",
+            source_root=src_root,
+            host_pi_layout=HostPiLayout(
+                pi_bin_dir=dir_a, pi_exec_name="pi", node_bin_dir=safe_node_dir
+            ),
+        )
+    )
+    ev_pb = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "o4",
+            source_root=src_root,
+            host_pi_layout=HostPiLayout(
+                pi_bin_dir=dir_b, pi_exec_name="pi", node_bin_dir=safe_node_dir
+            ),
+        )
+    )
+    assert (
+        ev_pa._trial_fingerprint(task, arm, source_digest="s1", image="img:1")
+        != ev_pb._trial_fingerprint(task, arm, source_digest="s1", image="img:1")
+    )
+
+    # 4. Real /bin/sh test of strict check_pi: --mode text + config.json rejected;
+    # --mode <mode> json accepted.
+    bad_pi = tmp_path / "bad-pi"
+    bad_pi.write_text(
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.0; exit 0; fi\n'
+        "printf '%s\\n%s\\n' '--mode text' '--config config.json'; exit 0\n",
+        encoding="utf-8",
+    )
+    bad_pi.chmod(0o755)
+    good_pi = tmp_path / "good-pi"
+    good_pi.write_text(
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.5; exit 0; fi\n'
+        "echo '--mode <mode> json rpc'; exit 0\n",
+        encoding="utf-8",
+    )
+    good_pi.chmod(0o755)
+    check_fn = (
+        'check_pi() { cand="$1"; [ -x "$cand" ] || return 1; '
+        '"$cand" --version >/dev/null 2>&1 || return 1; '
+        'help_out=$("$cand" --help 2>&1) || return 1; '
+        'printf "%s\\n" "$help_out" | grep -E -- "--mode" '
+        "| grep -Eq '(^|[^[:alnum:]_.-])json([^[:alnum:]_.-]|$)' || return 1; }\n"
+    )
+    assert subprocess.run(["/bin/sh", "-c", check_fn + f'check_pi "{bad_pi}"']).returncode != 0
+    assert subprocess.run(["/bin/sh", "-c", check_fn + f'check_pi "{good_pi}"']).returncode == 0
+
+    # 5. Auto arm continues when Pi provisioning fails if container opencode is available,
+    # and disables incompatible PATH pi via OLYMPUS_PI_BIN so runtime auto selects opencode.
+    class _PiFailOpenCodeOkRunner(_FakeDockerRunner):
+        def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if len(argv) > 1 and argv[1] == "exec":
+                cmd = argv[-1]
+                if "# OLYMPUS_PI_PROVISION" in cmd:
+                    return subprocess.CompletedProcess(argv, 1, stdout="", stderr="pi missing")
+                if "opencode --version" in cmd:
+                    return subprocess.CompletedProcess(argv, 0, stdout="opencode 1.0\n", stderr="")
+            return super().__call__(argv, **kwargs)
+
+    runner = _PiFailOpenCodeOkRunner(
+        envelope_by_workflow={"pstack_bugfix": {"status": "completed", "run_id": "r-oc"}},
+        reward_by_workflow={"pstack_bugfix": "1"},
+    )
+    ev_auto = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-auto-oc",
+            source_root=src_root,
+            build_missing_images=False,
+        ),
+        cli=DockerCli(runner=runner),
+    )
+    res_auto = asyncio.run(ev_auto.run_trial(task, arm))
+    assert res_auto.resolved is True
+    session_cmds = [c[-1] for c in runner.calls if c[1] == "exec" and " session start " in c[-1]]
+    assert "OLYMPUS_PI_BIN=/nonexistent/olympus-pi-disabled" in session_cmds[0]
+
+    # Explicit pi arm still fails closed when Pi provisioning fails even if opencode exists.
+    explicit_pi_arm = WorkflowArmSpec(
+        label="pi-explicit", workflow="pstack_bugfix", worker_driver="pi"
+    )
+    res_pi = asyncio.run(ev_auto.run_trial(task, explicit_pi_arm))
+    assert res_pi.resolved is False
+    assert res_pi.failure_category == "infra_error"
