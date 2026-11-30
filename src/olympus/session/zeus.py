@@ -37,8 +37,8 @@ from olympus.graph.loader import (
     list_builtin_workflows,
     load_workflow,
 )
-from olympus.harness.loop import AgentLoop
 from olympus.providers.base import LLMProvider, ToolSpec
+from olympus.providers.types import ChatMessage
 from olympus.tools.aci import WorkspaceToolkit
 
 WorkspaceModeName = Literal["brownfield", "greenfield", "spec_only"]
@@ -1297,17 +1297,12 @@ class ZeusService:
             catalog_summary=catalog_summary,
             constraints=constraints,
         )
-        loop = AgentLoop(
+        loop_result = _run_zeus_router_turn(
             provider=self.provider,
             toolkit=toolkit,
-            actor="zeus",
-            max_steps=self.config.max_steps,
-            synthesize_on_max_steps=True,
-            pre_tool_hook=toolkit.as_pre_tool_hook(),
-        )
-        loop_result = loop.run(
             system_prompt=_ZEUS_SYSTEM_PROMPT,
             user_prompt=user_prompt,
+            max_steps=self.config.max_steps,
             temperature=self.config.temperature,
         )
         reply_text = loop_result.final_content.strip()
@@ -1346,6 +1341,144 @@ class ZeusService:
             output_tokens=loop_result.total_output_tokens,
         )
         return turn_result, list(toolkit.dispatch_requests)
+
+
+@dataclass(frozen=True)
+class _ZeusRouterOutcome:
+    final_content: str
+    steps_taken: int
+    stop_reason: str
+    total_input_tokens: int
+    total_output_tokens: int
+
+
+def _is_transient_timeout(exc: BaseException) -> bool:
+    """Detect built-in and HTTP/SDK timeout errors across __cause__ and __context__."""
+    seen: set[int] = set()
+    pending: list[BaseException] = [exc]
+    while pending:
+        cur = pending.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, TimeoutError):
+            return True
+        cls_name = type(cur).__name__.lower()
+        msg = str(cur).lower()
+        if "timeout" in cls_name or "timed out" in msg or "timeout" in msg:
+            return True
+        if cur.__cause__ is not None:
+            pending.append(cur.__cause__)
+        if cur.__context__ is not None:
+            pending.append(cur.__context__)
+    return False
+
+
+def _run_zeus_router_turn(
+    *,
+    provider: LLMProvider,
+    toolkit: ZeusToolkit,
+    system_prompt: str,
+    user_prompt: str,
+    max_steps: int,
+    temperature: float,
+) -> _ZeusRouterOutcome:
+    """Bounded read-only CoS routing turn over Zeus's control/read tools."""
+    messages: list[ChatMessage] = [
+        ChatMessage(role="system", content=system_prompt),
+        ChatMessage(role="user", content=user_prompt),
+    ]
+    tools = toolkit.tool_specs()
+    pre_tool_hook = toolkit.as_pre_tool_hook()
+    limit = max(1, max_steps)
+    total_in = 0
+    total_out = 0
+    provider_calls = 0
+    retried_timeout = False
+    synthesis_prompt_appended = False
+
+    while provider_calls < limit:
+        synthesizing = provider_calls == limit - 1 and any(
+            msg.role == "tool" for msg in messages
+        )
+        if synthesizing and not synthesis_prompt_appended:
+            synthesis_prompt_appended = True
+            messages.append(
+                ChatMessage(
+                    role="user",
+                    content=(
+                        "Tool step limit reached. Synthesize your final response concisely "
+                        "using the evidence gathered so far, with no further tool calls."
+                    ),
+                )
+            )
+        step_tools: Sequence[ToolSpec] = () if synthesizing else tools
+        provider_calls += 1
+        try:
+            resp = provider.complete(
+                messages=messages,
+                tools=step_tools,
+                temperature=temperature,
+            )
+        except Exception as exc:  # noqa: BLE001 - preserve dispatched runs and token accounting
+            if not retried_timeout and _is_transient_timeout(exc) and provider_calls < limit:
+                retried_timeout = True
+                continue
+            return _ZeusRouterOutcome(
+                final_content="",
+                steps_taken=provider_calls,
+                stop_reason=f"provider_error: {exc}",
+                total_input_tokens=total_in,
+                total_output_tokens=total_out,
+            )
+        retried_timeout = False
+
+        total_in += resp.usage.input_tokens
+        total_out += resp.usage.output_tokens
+        messages.append(
+            ChatMessage(
+                role="assistant",
+                content=resp.content,
+                tool_calls=resp.tool_calls,
+            )
+        )
+        if synthesizing:
+            return _ZeusRouterOutcome(
+                final_content=resp.content,
+                steps_taken=provider_calls,
+                stop_reason="completed" if resp.content.strip() else "max_steps",
+                total_input_tokens=total_in,
+                total_output_tokens=total_out,
+            )
+        if not resp.tool_calls:
+            return _ZeusRouterOutcome(
+                final_content=resp.content,
+                steps_taken=provider_calls,
+                stop_reason="completed",
+                total_input_tokens=total_in,
+                total_output_tokens=total_out,
+            )
+        for tc in resp.tool_calls:
+            allowed, reason = pre_tool_hook(tc.name, tc.arguments)
+            output = (
+                f"BLOCKED: {reason}" if not allowed else toolkit.execute(tc.name, tc.arguments)
+            )
+            messages.append(
+                ChatMessage(
+                    role="tool",
+                    content=output,
+                    tool_call_id=tc.id,
+                    name=tc.name,
+                )
+            )
+
+    return _ZeusRouterOutcome(
+        final_content="",
+        steps_taken=provider_calls,
+        stop_reason="max_steps",
+        total_input_tokens=total_in,
+        total_output_tokens=total_out,
+    )
 
 
 __all__ = [

@@ -24,9 +24,10 @@ from olympus.core.control import RunControl
 from olympus.core.dag import validate_design_spec, validate_goal_spec
 from olympus.core.store import RunStore
 from olympus.harness.driver import DriverRegistry, ExecutionDriversConfig
-from olympus.harness.loop import AgentLoop
+from olympus.harness.parsing import parse_model_json
 from olympus.harness.structured import run_structured_turn
 from olympus.providers.base import LLMProvider
+from olympus.providers.types import ChatMessage
 from olympus.stages.common import (
     default_artifacts_root,
     format_workspace_inventory,
@@ -208,20 +209,13 @@ def _probe_with_provider(
     workspace_root: Path,
 ) -> TriageResult | None:
     """One structured extraction probe; any failure downgrades instead of crashing."""
-    toolkit = WorkspaceToolkit(workspace_root, read_only=True)
-    loop = AgentLoop(
-        provider=provider,
-        toolkit=toolkit,
-        actor="intake:probe",
-        max_steps=2,
-        synthesize_on_max_steps=True,
-    )
+    _ = workspace_root
     goal_schema = json.dumps(GoalSpec.model_json_schema(), ensure_ascii=False)
     design_schema = json.dumps(DesignSpec.model_json_schema(), ensure_ascii=False)
     user_prompt = (
         "Decide whether the input already contains a frozen DesignSpec (modules, target "
         "paths, interfaces) or a frozen GoalSpec (requirements with verifiable acceptance "
-        "criteria). Return ONLY JSON: {\"design\": <DesignSpec|null>, \"goal\": <GoalSpec|null>}. "
+        'criteria). Return ONLY JSON: {"design": <DesignSpec|null>, "goal": <GoalSpec|null>}. '
         "Never invent module boundaries that the input does not support; leave both null "
         "when the text is just a raw idea. Preserve design_tradeoffs only when the input "
         "explicitly supports both the selected choice and its cost.\n"
@@ -229,50 +223,96 @@ def _probe_with_provider(
         f"GoalSpec schema: {goal_schema}\n\n"
         f"Input:\n{text}"
     )
-    try:
-        probe = loop.run_structured(
-            system_prompt=(
-                "You are the Olympus4SWE intake triager. Never trust filenames or UI claims; "
-                "judge only the actual content. Prefer returning null over inventing detail."
-            ),
-            user_prompt=user_prompt,
-            model_cls=ExtractionProbe,
+    system_prompt = (
+        "You are the Olympus4SWE intake triager. Never trust filenames or UI claims; "
+        "judge only the actual content. Prefer returning null over inventing detail."
+    )
+    messages: list[ChatMessage] = [
+        ChatMessage(role="system", content=system_prompt),
+        ChatMessage(role="user", content=user_prompt),
+    ]
+    design: DesignSpec | None = None
+    goal: GoalSpec | None = None
+    fallback_design: DesignSpec | None = None
+    fallback_goal: GoalSpec | None = None
+    for attempt in range(2):
+        try:
+            response = provider.complete(messages=messages)
+        except Exception:  # noqa: BLE001 - any provider failure downgrades or uses valid prior
+            break
+        try:
+            probe = parse_model_json(response.content, ExtractionProbe)
+        except (ValueError, json.JSONDecodeError, ValidationError) as exc:
+            if attempt == 1:
+                break
+            messages.append(ChatMessage(role="assistant", content=response.content))
+            messages.append(
+                ChatMessage(
+                    role="user",
+                    content=(
+                        f"Your previous response failed schema validation ({exc}). "
+                        'Return ONLY a single valid JSON object: {"design": <DesignSpec|null>, '
+                        '"goal": <GoalSpec|null>}.'
+                    ),
+                )
+            )
+            continue
+
+        inner_err: ValidationError | None = None
+        design = None
+        goal = None
+        if probe.design is not None:
+            try:
+                design = DesignSpec.model_validate(probe.design)
+            except ValidationError as exc:
+                inner_err = exc
+        if probe.goal is not None:
+            try:
+                goal = GoalSpec.model_validate(probe.goal)
+            except ValidationError as exc:
+                inner_err = inner_err or exc
+        if inner_err is not None and attempt == 0:
+            fallback_design = design
+            fallback_goal = goal
+            messages.append(ChatMessage(role="assistant", content=response.content))
+            messages.append(
+                ChatMessage(
+                    role="user",
+                    content=(
+                        f"Your previous response failed nested schema validation ({inner_err}). "
+                        'Return ONLY a single valid JSON object: {"design": <DesignSpec|null>, '
+                        '"goal": <GoalSpec|null>}.'
+                    ),
+                )
+            )
+            continue
+        break
+
+    design = design or fallback_design
+    goal = goal or fallback_goal
+
+    if design is not None and not validate_design_spec(design):
+        return TriageResult(
+            maturity=InputMaturity.DESIGN_SPEC_READY,
+            reasons=[
+                "Provider extraction produced a valid DesignSpec with disjoint module "
+                "paths and at least one seam.",
+            ],
+            extracted_design=design,
         )
-    except Exception:  # noqa: BLE001 - any provider/parse failure downgrades to raw intent
-        return None
 
-    if probe.design is not None:
-        try:
-            design = DesignSpec.model_validate(probe.design)
-        except ValidationError:
-            design = None
-        if design is not None and not validate_design_spec(design):
-            return TriageResult(
-                maturity=InputMaturity.DESIGN_SPEC_READY,
-                reasons=[
-                    "Provider extraction produced a valid DesignSpec with disjoint module "
-                    "paths and at least one seam.",
-                ],
-                extracted_design=design,
-            )
-
-    if probe.goal is not None:
-        try:
-            goal = GoalSpec.model_validate(probe.goal)
-        except ValidationError:
-            goal = None
-        if goal is not None and not validate_goal_spec(
-            goal, strict_ears=False, require_out_of_scope=False
-        ):
-            return TriageResult(
-                maturity=InputMaturity.GOAL_SPEC_READY,
-                reasons=[
-                    "Provider extraction produced a valid GoalSpec, but the design seams "
-                    "below are still missing.",
-                    *_missing_seam_reasons(goal),
-                ],
-                extracted_goal=goal,
-            )
+    if goal is not None and not validate_goal_spec(
+        goal, strict_ears=False, require_out_of_scope=False
+    ):
+        return TriageResult(
+            maturity=InputMaturity.GOAL_SPEC_READY,
+            reasons=[
+                "Provider extraction produced a valid GoalSpec, but the design seams "
+                "below are still missing.",
+                *_missing_seam_reasons(goal),
+            ],
+            extracted_goal=goal,
+        )
     return None
 
 
@@ -445,16 +485,6 @@ class DesignStage:
             f"Return DesignSpec JSON matching schema:\n{schema_json}"
         )
 
-        loop = AgentLoop(
-            provider=self.provider,
-            toolkit=toolkit,
-            store=self.store,
-            run_id=run_id,
-            actor="design:architect",
-            max_steps=max_steps,
-            trace_path=trace_path,
-        )
-
         def stamp_binding(candidate: DesignSpec) -> DesignSpec:
             return candidate.model_copy(
                 update={
@@ -471,7 +501,6 @@ class DesignStage:
             raise DesignValidationError(violations)
 
         design = run_structured_turn(
-            loop=loop,
             driver=driver,
             driver_model=driver_model,
             store=self.store,

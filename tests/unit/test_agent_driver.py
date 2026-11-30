@@ -1,128 +1,221 @@
-from collections.abc import Sequence
+"""Tests enforcing external-driver-only resolution and zero custom native coding agent."""
+
+from __future__ import annotations
+
 from pathlib import Path
-from threading import Thread
+from typing import Any
 
-from olympus.harness.driver import ActiveTurnHandle, DriverTurnRequest
-from olympus.harness.native import NativeDriver
-from olympus.providers.types import ChatMessage, LLMResponse, MockLLMProvider, ToolCall, ToolSpec
+import pytest
 
-
-def test_native_steer_preserves_exploration_and_emits_milestone(tmp_path: Path) -> None:
-    (tmp_path / "notes.txt").write_text("repository fact", encoding="utf-8")
-    provider = MockLLMProvider(
-        responses=[
-            LLMResponse(
-                content="Exploring",
-                tool_calls=(
-                    ToolCall(
-                        id="read", name="read_file", arguments={"path": str(tmp_path / "notes.txt")}
-                    ),
-                ),
-            ),
-            LLMResponse(content="Done"),
-        ]
-    )
-    handles: list[ActiveTurnHandle] = []
-    steered: list[dict[str, object]] = []
-
-    def on_event(kind: str, payload: dict[str, object]) -> None:
-        if kind == "agent.tool_finished":
-
-            def steer() -> None:
-                assert handles[0].steer("Use the fact you just read", source="human")
-
-            thread = Thread(target=steer)
-            thread.start()
-            thread.join()
-        if kind == "agent.steered":
-            steered.append(payload)
-
-    outcome = NativeDriver(provider=provider).run_turn(
-        DriverTurnRequest(
-            workspace_path=tmp_path,
-            env_root=tmp_path,
-            actor="worker",
-            system_prompt="System",
-            user_prompt="Explore",
-        ),
-        on_event=on_event,
-        on_handle=handles.append,
-    )
-
-    assert outcome.completed and outcome.driver_name == "native"
-    messages, _ = provider.recorded_requests[1]
-    assert any(msg.role == "tool" and "repository fact" in msg.content for msg in messages)
-    assert messages[-1] == ChatMessage(role="user", content="Use the fact you just read")
-    assert len(steered) == 1 and steered[0]["source"] == "human"
-    assert "Use the fact you just read" not in str(steered[0])
-    assert not handles[0].steer("Too late", source="human")
+from olympus.harness.driver import (
+    DriverRegistry,
+    DriverTurnRequest,
+    ExecutionDriversConfig,
+    ExternalDriverUnavailableError,
+    TurnOutcome,
+    default_driver_factories,
+    register_external_driver,
+    resolve_driver_spec,
+    unregister_external_driver,
+)
+from olympus.providers.types import LLMResponse, MockLLMProvider
 
 
-def test_native_cancel_during_provider_skips_tools_and_further_calls(tmp_path: Path) -> None:
-    handles: list[ActiveTurnHandle] = []
-    target = tmp_path / "cancelled.txt"
+class _StubExternalProvider:
+    model_name = "demo-model"
+    provider_name = "demo"
+    supports_external_driver = True
 
-    def respond(messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]) -> LLMResponse:
-        thread = Thread(target=handles[0].cancel, kwargs={"reason": "human_paused"})
-        thread.start()
-        thread.join()
-        return LLMResponse(
-            content="",
-            tool_calls=(
-                ToolCall(
-                    id="write",
-                    name="write_file",
-                    arguments={
-                        "path": str(target),
-                        "content": "should never be written",
-                    },
-                ),
-            ),
+    def complete(self, *, messages: Any, tools: Any = (), temperature: float = 0.0) -> LLMResponse:
+        del messages, tools, temperature
+        return LLMResponse(content="ok")
+
+
+class _CustomExternalDriver:
+    name = "custom_cli"
+
+    def run_turn(
+        self,
+        request: DriverTurnRequest,
+        *,
+        on_event: Any = None,
+        on_handle: Any = None,
+    ) -> TurnOutcome:
+        del request, on_event, on_handle
+        return TurnOutcome(
+            completed=True,
+            stop_reason="completed",
+            final_content="custom-ok",
+            steps_taken=1,
+            driver_name=self.name,
         )
 
-    provider = MockLLMProvider(responder=respond)
-    outcome = NativeDriver(provider=provider).run_turn(
-        DriverTurnRequest(
-            workspace_path=tmp_path,
-            env_root=tmp_path,
-            actor="worker",
-            system_prompt="System",
-            user_prompt="Explore",
-        ),
-        on_handle=handles.append,
+
+@pytest.mark.parametrize("bad_spec", ["native", "NATIVE", "native@demo-model"])
+def test_native_driver_spec_rejected_everywhere(bad_spec: str) -> None:
+    with pytest.raises(ValueError, match="removed"):
+        ExecutionDriversConfig(worker_driver=bad_spec)
+    with pytest.raises(ValueError, match="removed"):
+        ExecutionDriversConfig(reviewer_driver=bad_spec)
+    with pytest.raises(ValueError, match="removed"):
+        ExecutionDriversConfig(stage_driver=bad_spec)
+    with pytest.raises(ValueError, match="removed"):
+        ExecutionDriversConfig(role_drivers={"builder": bad_spec})
+    with pytest.raises(ValueError, match="removed"):
+        resolve_driver_spec(bad_spec, provider=_StubExternalProvider())
+    with pytest.raises(ValueError, match="removed"):
+        DriverRegistry().resolve(bad_spec)
+
+
+def test_registry_and_plugin_hook_reject_native_name() -> None:
+    with pytest.raises(ValueError, match="removed"):
+        DriverRegistry({"native": _CustomExternalDriver()})
+    for bad_name in (
+        "native",
+        "auto",
+        "pi",
+        "opencode",
+        "native@other",
+        "bad name",
+        " foo",
+        "foo\t",
+        "foo@bar",
+    ):
+        with pytest.raises(ValueError, match="Invalid external driver name"):
+            register_external_driver(bad_name, lambda _ctx: _CustomExternalDriver())
+
+
+@pytest.mark.real_driver_resolution
+def test_self_unregistering_probe_does_not_abort_auto_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import olympus.harness.opencode as opencode_mod
+    import olympus.harness.pi as pi_mod
+
+    monkeypatch.setattr(pi_mod, "pi_available", lambda: False)
+    monkeypatch.setattr(opencode_mod, "opencode_available", lambda: True)
+
+    def _self_removing_probe(_provider: Any) -> bool:
+        unregister_external_driver("ephemeral_plugin")
+        return False
+
+    register_external_driver(
+        "ephemeral_plugin",
+        lambda _ctx: _CustomExternalDriver(),
+        is_available=_self_removing_probe,
     )
+    try:
+        resolved = resolve_driver_spec("auto", provider=_StubExternalProvider())
+        assert resolved == "opencode@demo-model"
+    finally:
+        unregister_external_driver("ephemeral_plugin")
 
-    assert not outcome.completed and outcome.stop_reason == "cancelled"
-    assert not target.exists()
-    assert len(provider.recorded_requests) == 1
 
-
-def test_native_cancel_during_reservation_releases_unused_call(tmp_path: Path) -> None:
-    from olympus.core.contracts import BudgetLedger
+def test_session_runner_recovers_legacy_native_run_with_explicit_override(
+    tmp_path: Path,
+) -> None:
     from olympus.core.store import RunStore
+    from olympus.graph.loader import load_workflow
+    from olympus.session.runner import SessionConfig, SessionRunner
 
-    handles: list[ActiveTurnHandle] = []
-
-    class CancellingStore(RunStore):
-        def reserve_llm_call(self, run_id: str, *, actor: str, purpose: str) -> BudgetLedger:
-            ledger = super().reserve_llm_call(run_id, actor=actor, purpose=purpose)
-            handles[0].cancel(reason="human_paused")
-            return ledger
-
-    store = CancellingStore(tmp_path / "run.db")
-    run_id = store.create_run(title="Cancellation at reservation")
-    provider = MockLLMProvider(responses=[LLMResponse(content="Should not be called")])
-    outcome = NativeDriver(provider=provider, store=store, run_id=run_id).run_turn(
-        DriverTurnRequest(
-            workspace_path=tmp_path,
-            env_root=tmp_path,
-            actor="worker",
-            system_prompt="System",
-            user_prompt="Explore",
-        ),
-        on_handle=handles.append,
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    state_dir = tmp_path / "state"
+    store = RunStore(state_dir / "olympus.db")
+    run_id = store.create_run(
+        title="Legacy native run",
+        execution_drivers={
+            "stage_driver": "native",
+            "worker_driver": "auto",
+            "reviewer_driver": "auto",
+            "role_drivers": {"builder": "native"},
+        },
     )
+    definition = load_workflow("repo_fast_patch")
 
-    assert outcome.stop_reason == "cancelled"
-    assert not provider.recorded_requests
-    assert store.get_run(run_id)["budget_ledger"] == BudgetLedger()
+    # Without override, legacy persisted "native" still fails validation.
+    unpatched = SessionRunner(
+        SessionConfig(workspace_root=repo, state_dir=state_dir, provider="mock")
+    )
+    with pytest.raises(ValueError, match="removed"):
+        unpatched._runtime(run_id, definition)
+
+    # With explicit overrides (including unnormalized role key casing/whitespace), recovery works.
+    overridden = SessionRunner(
+        SessionConfig(
+            workspace_root=repo,
+            state_dir=state_dir,
+            provider="mock",
+            stage_driver="opencode",
+            role_drivers={" BUILDER ": "opencode"},
+        )
+    )
+    runtime = overridden._runtime(run_id, definition)
+    assert runtime.execution_drivers.stage_driver == "opencode"
+    assert runtime.execution_drivers.role_drivers["builder"] == "opencode"
+
+
+@pytest.mark.real_driver_resolution
+def test_auto_fails_closed_without_external_drivers(monkeypatch: pytest.MonkeyPatch) -> None:
+    import olympus.harness.opencode as opencode_mod
+    import olympus.harness.pi as pi_mod
+
+    monkeypatch.setattr(pi_mod, "pi_available", lambda: False)
+    monkeypatch.setattr(opencode_mod, "opencode_available", lambda: False)
+
+    with pytest.raises(ExternalDriverUnavailableError, match="No external coding agent"):
+        resolve_driver_spec("auto", provider=_StubExternalProvider())
+    with pytest.raises(ExternalDriverUnavailableError, match="No external coding agent"):
+        resolve_driver_spec("auto", provider=MockLLMProvider())
+
+
+@pytest.mark.real_driver_resolution
+def test_auto_prefers_pi_then_opencode(monkeypatch: pytest.MonkeyPatch) -> None:
+    import olympus.harness.opencode as opencode_mod
+    import olympus.harness.pi as pi_mod
+
+    provider = _StubExternalProvider()
+    monkeypatch.setattr(pi_mod, "pi_available", lambda: True)
+    monkeypatch.setattr(opencode_mod, "opencode_available", lambda: True)
+    assert resolve_driver_spec("auto", provider=provider) == "pi@demo-model"
+    assert resolve_driver_spec("auto@override-model", provider=provider) == "pi@override-model"
+
+    monkeypatch.setattr(pi_mod, "pi_available", lambda: False)
+    assert resolve_driver_spec("auto", provider=provider) == "opencode@demo-model"
+
+
+@pytest.mark.real_driver_resolution
+def test_register_external_driver_supports_future_agents(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import olympus.harness.opencode as opencode_mod
+    import olympus.harness.pi as pi_mod
+
+    monkeypatch.setattr(pi_mod, "pi_available", lambda: False)
+    monkeypatch.setattr(opencode_mod, "opencode_available", lambda: False)
+
+    register_external_driver(
+        "custom_cli",
+        lambda _ctx: _CustomExternalDriver(),
+        is_available=lambda _provider: True,
+    )
+    try:
+        resolved = resolve_driver_spec("auto", provider=_StubExternalProvider())
+        assert resolved == "custom_cli@demo-model"
+        registry = DriverRegistry().with_factories(
+            default_driver_factories(store=None, run_id=None, provider=_StubExternalProvider())
+        )
+        driver, model = registry.resolve(resolved)
+        assert model == "demo-model"
+        outcome = driver.run_turn(
+            DriverTurnRequest(
+                workspace_path=tmp_path,
+                env_root=tmp_path,
+                system_prompt="sys",
+                user_prompt="user",
+                actor="worker",
+            )
+        )
+        assert outcome.completed and outcome.driver_name == "custom_cli"
+    finally:
+        unregister_external_driver("custom_cli")
