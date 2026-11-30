@@ -39,6 +39,7 @@ import type {
 } from "../api/types";
 import { localized } from "../i18n/localized";
 import { tr } from "../i18n/translate";
+import { eventSequence } from "../lib/eventLink";
 import {
   APPROVAL_LABELS,
   currentStage,
@@ -348,13 +349,15 @@ export class Workbench {
     const queryView = this.params.get("view");
     const queryTab = this.params.get("tab");
     const queryRun = this.params.get("run")?.trim() || null;
+    const view = isView(hashView) ? hashView : isView(queryView) ? queryView : "topology";
+    const event = view === "events" ? eventSequence(this.params.get("event")) : undefined;
     this.sse = this.params.get("nosse") !== "1";
     const storedTabs = readStoredTabs();
     const initialTabs =
       queryRun && !storedTabs.includes(queryRun) ? [queryRun, ...storedTabs] : storedTabs;
     this.state = {
       activeSurface: queryRun ? "oracle" : "board",
-      eventFocus: null,
+      eventFocus: queryRun && event !== undefined ? { runId: queryRun, seq: event } : null,
       workspaces: [],
       selectedWorkspaceId: null,
       boardModeFilter: "all",
@@ -371,7 +374,7 @@ export class Workbench {
       pendingRulingTotal: 0,
       runId: queryRun,
       projection: null,
-      view: isView(hashView) ? hashView : isView(queryView) ? queryView : "topology",
+      view,
       selectedTaskId: this.params.get("task") || null,
       workflowNode: null,
       deliveryEvidence: null,
@@ -441,7 +444,8 @@ export class Workbench {
       listWorkspaces().catch(() => ({ ok: true as const, workspaces: [] })),
       listRuns({ includeArchived: true, limit: 200 }),
     ]);
-    if (!allData.runs.length) {
+    const eventLink = queryRun && this.state.view === "events" && this.params.has("event");
+    if (!allData.runs.length && !eventLink) {
       seeded = true;
       await seedDemo();
       [wsData, allData] = await Promise.all([
@@ -983,9 +987,14 @@ export class Workbench {
 
   private syncUrl(): void {
     const url = new URL(window.location.href);
-    if (this.state.activeSurface === "oracle" && this.state.runId) {
-      url.searchParams.set("run", this.state.runId);
-      url.hash = this.state.view;
+    const { activeSurface, runId, view, eventFocus } = this.state;
+    url.searchParams.delete("event");
+    if (activeSurface === "oracle" && runId) {
+      url.searchParams.set("run", runId);
+      url.hash = view;
+      if (view === "events" && eventFocus?.runId === runId) {
+        url.searchParams.set("event", String(eventFocus.seq));
+      }
     } else {
       url.searchParams.delete("run");
       url.hash = "";

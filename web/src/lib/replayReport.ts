@@ -1,5 +1,6 @@
 import type { useT } from "../i18n";
 import { publicId } from "./evidenceId";
+import { eventLink } from "./eventLink";
 import type { MilestoneCategory } from "./replayMilestones";
 import { versionDecisionLabels, versionLabels, type SavedVersion, type VersionApproval } from "./specVersions";
 import type { indexReplay } from "./taskReplay";
@@ -52,10 +53,6 @@ function markdownText(value: string) {
     .replace(/[\\`*_[\]{}()~|]/g, "\\$&");
 }
 
-function markdownNote(note: ReturnType<typeof reportNote>) {
-  return `#${note.event_seq} ${markdownText(note.label)}${note.actor ? ` · \`${note.actor}\`` : ""}`;
-}
-
 function versionMetadata(record: SavedVersion | VersionApproval) {
   return [record.artifact_id, record.content_hash, record.actor, record.created_at]
     .filter(Boolean).map(value => "`" + value + "`").join(" · ");
@@ -63,10 +60,16 @@ function versionMetadata(record: SavedVersion | VersionApproval) {
 
 function reportMarkdown(report: ReplayReport, t: Translate): string {
   const range = report.covered_range;
+  const event = (sequence: number) => {
+    const link = eventLink(report.run_id, sequence);
+    return link ? `[#${sequence}](<${link}>)` : `#${sequence}`;
+  };
+  const markdownNote = ({ event_seq, label, actor }: ReturnType<typeof reportNote>) =>
+    `${event(event_seq)} ${markdownText(label)}${actor ? ` · \`${actor}\`` : ""}`;
   const lines = [
     `# ${t("故障复盘报告")}`, "",
     `- ${t("运行编号")} ${report.run_id ? `\`${report.run_id}\`` : t("未显示")}`,
-    `- ${t("事件序号")} #${report.selected_event_seq}`,
+    `- ${t("事件序号")} ${event(report.selected_event_seq)}`,
     `- ${t("覆盖范围")} ${range ? `#${range.first_event_seq}–#${range.last_event_seq}` : t("尚无事件记录")}`,
     "", `## ${t("关键节点总览")}`, "",
   ];
@@ -89,7 +92,7 @@ function reportMarkdown(report: ReplayReport, t: Translate): string {
   if (!versions.length && !unlinked.length) lines.push(t("此时尚无规格版本或相关审批记录。"));
   for (const saved of versions) {
     const version = saved.version === undefined ? t("版本号未记录") : "v" + saved.version;
-    const source = "- #" + saved.event_seq + " " + t(versionLabels[saved.target]) + " · " + version;
+    const source = "- " + event(saved.event_seq) + " " + t(versionLabels[saved.target]) + " · " + version;
     lines.push([source, versionMetadata(saved)].filter(Boolean).join(" · "));
     for (const approval of saved.approvals) {
       lines.push("  - " + markdownNote({ ...approval, actor: approval.actor, label: t(versionDecisionLabels[approval.decision]) }) +

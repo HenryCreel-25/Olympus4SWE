@@ -155,8 +155,8 @@ def test_spec_version_history_matches_prior_saves_and_exports_at_the_cursor(work
     }
     later = next(item for item in versions["versions"] if item["event_seq"] == v4)
     assert [decision["event_seq"] for decision in later["approvals"]] == [reviewed]
-    assert f"#{v4} Goal specification · v4" in full_md
-    assert f"#{reviewed} Approval granted" in full_md
+    for seq, label in ((v4, "Goal specification · v4"), (reviewed, "Approval granted")):
+        assert f"[#{seq}](<{url}/?run={run_id}&event={seq}#events>) {label}" in full_md
 
     older_card.get_by_role("button", name=f"Open save event · #{v3}").click()
     expect(replay.get_by_role("slider")).to_have_value(str(v3))
@@ -288,12 +288,12 @@ def test_execution_timeline_recovers_history_read_and_marks_legacy_empty(workben
 def test_event_browser_finds_historical_events_and_opens_task_and_replay(workbench, browser):
     store, run_id, url = workbench
     horizon = store.list_events(run_id)[-1].event_seq
-    page = browser.new_page()
+    page = browser.new_page(permissions=["clipboard-read", "clipboard-write"])
     expect = playwright.expect
     writes = []
     page.on("request", lambda request: writes.append(request.method)
             if request.url.startswith(f"{url}/api/") and request.method != "GET" else None)
-    page.goto(f"{url}/?run={run_id}&lang=en#matrix")
+    page.goto(f"{url}/?run={run_id}&lang=en&secret=sk-fixture-url-event#matrix")
     page.get_by_role("link", name="Event browser").click()
     panel = page.get_by_role("region", name="Run events")
     rows = panel.locator(".event-browser-list > li")
@@ -324,6 +324,34 @@ def test_event_browser_finds_historical_events_and_opens_task_and_replay(workben
     expect(rows.first).to_contain_text("#9")
     rows.first.locator("summary").press("Enter")
     expect(rows.first.locator("pre")).to_contain_text('"attempt": 2')
+    rows.first.get_by_role("button", name="Copy event link").click()
+    expect(page.get_by_text("Event link copied", exact=True)).to_be_visible()
+    link = page.evaluate("navigator.clipboard.readText()")
+    assert link == f"{url}/?run={run_id}&event=9#events"
+
+    linked = browser.new_page()
+    linked.on("request", lambda request: writes.append(request.method)
+              if request.url.startswith(f"{url}/api/") and request.method != "GET" else None)
+    linked.route(re.compile(rf"^{re.escape(url)}/api/runs(?:\?|$)"), lambda route: route.fulfill(
+        json={"ok": True, "runs": [], "pantheon": []},
+    ))
+    linked.goto(link)
+    linked_panel = linked.get_by_role("region", name="Run events")
+    expect(linked_panel.get_by_role("searchbox")).to_have_value("#9")
+    expect(linked_panel.get_by_role("listitem")).to_have_count(1)
+    expect(linked_panel.get_by_role("listitem").locator("pre")).to_be_visible()
+    expect(linked_panel.get_by_role("listitem").locator("pre")).to_contain_text('"event_seq": 9')
+    linked.get_by_role("link", name="Traceability matrix").click()
+    assert "event=" not in linked.url
+    linked.get_by_role("link", name="Event browser").click()
+    expect(linked_panel.get_by_role("searchbox")).to_have_value("")
+    linked.goto(f"{url}/?run={run_id}&event=9007199254740992#events")
+    expect(linked_panel.get_by_role("searchbox")).to_have_value("")
+    linked.goto(f"{url}/?run={run_id}&event={horizon + 1}#events")
+    expect(linked_panel).to_contain_text(f"Loaded through event #{horizon}")
+    expect(linked_panel).to_contain_text("No matching events in the loaded history")
+    linked.close()
+
     rows.first.get_by_role("button", name="Open task").click()
     expect(page.locator("#dock-title")).to_contain_text("T03-R1")
     rows.first.get_by_role("button", name="View in replay").click()
@@ -777,7 +805,7 @@ def test_replay_downloads_share_cursor_bounded_evidence_and_omit_private_fields(
     writes = []
     page.on("request", lambda req: writes.append(req.method)
             if req.url.startswith(f"{url}/api/") and req.method not in ("GET", "HEAD") else None)
-    page.goto(f"{url}/?run={run_id}&lang=en")
+    page.goto(f"{url}/?run={run_id}&lang=en&private={fake_key}")
     page.get_by_role("button", name="Failure review").click()
     dialog = page.get_by_role("dialog", name="Failure review")
     export = dialog.get_by_role("group", name="Export review")
@@ -806,8 +834,10 @@ def test_replay_downloads_share_cursor_bounded_evidence_and_omit_private_fields(
             {"first_event_seq": 1, "last_event_seq": cursor} if cursor else None
         )
         for stop in report["milestones"]:
-            assert stop["event_seq"] <= cursor
-            assert f"#{stop['event_seq']} {stop['label']}" in md
+            seq = stop["event_seq"]
+            assert seq <= cursor
+            link = f"{url}/?run={run_id}&event={seq}#events"
+            assert f"[#{seq}](<{link}>) {stop['label']}" in md
         return md, report
 
     expect(export).to_be_visible()
@@ -1297,8 +1327,10 @@ def test_board_compares_only_selected_runs_and_opens_recorded_evidence(workbench
     cell("Escape-hatch rejections", first).get_by_role("button").click()
     latest = store.list_events(first)[-1].event_seq
     expect(page.get_by_role("searchbox", name="Search run events")).to_have_value(f"#{latest}")
+    assert f"event={latest}#events" in page.url
 
     page.get_by_role("button", name="Back to Oracle Board").click()
+    assert "event=" not in page.url
     board.get_by_role("button", name="Compare runs", exact=True).click()
     delivery = "run-delivery-acceptance"
     checkbox(delivery).check()

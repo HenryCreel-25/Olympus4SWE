@@ -4,6 +4,7 @@ import type { RunProjection } from "../api/types";
 import { useRunEventHistory } from "../api/useRunEventHistory";
 import { useI18n } from "../i18n";
 import { eventEvidence } from "../lib/eventEvidence";
+import { eventLink } from "../lib/eventLink";
 import type { Workbench } from "../state/workbench";
 import { Badge, Notice } from "./ui";
 import "../styles/event-browser.css";
@@ -48,12 +49,12 @@ export function EventBrowser({ projection, workbench, onReplay, initialSeq }: {
   const dateFormat = new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "medium" });
   const taskIds = new Set(projection.dag.nodes.map(node => node.task_id));
 
-  async function copy(text: string) {
+  async function copy(text: string, kind: "evidence" | "link") {
     try {
       await navigator.clipboard.writeText(text);
-      workbench.toast(t("已复制事件证据"));
+      workbench.toast(t(kind === "link" ? "已复制事件链接" : "已复制事件证据"));
     } catch {
-      workbench.toast(t("无法复制事件证据"));
+      workbench.toast(t(kind === "link" ? "无法复制事件链接" : "无法复制事件证据"));
     }
   }
 
@@ -99,10 +100,11 @@ export function EventBrowser({ projection, workbench, onReplay, initialSeq }: {
     {visible.length > 0 && <ol className="event-browser-list" aria-label={t("运行事件")}>
       {visible.slice(current * PAGE_SIZE, (current + 1) * PAGE_SIZE).map(({ record, label, category }) => {
         const evidence = JSON.stringify(record, null, 2);
+        const link = eventLink(projection.run_id, record.event_seq);
         const taskId = record.task_id;
         const metadata = [record.actor, taskId, record.stage, record.tool].filter(Boolean).join(" · ");
         return <li key={record.event_seq}>
-          <details>
+          <details open={record.event_seq === initialSeq || undefined}>
             <summary>
               <code>#{record.event_seq}</code>
               <span className="event-browser-main"><strong>{label ? t(label) : record.event_type ?? t("事件类型未显示")}</strong>
@@ -120,7 +122,9 @@ export function EventBrowser({ projection, workbench, onReplay, initialSeq }: {
                   {t("打开任务")}
                 </button>}
                 <button type="button" className="btn" onClick={() => onReplay(record.event_seq)}>{t("在复盘中查看")}</button>
-                <button type="button" className="btn" onClick={() => void copy(evidence)}>{t("复制事件证据")}</button>
+                <button type="button" className="btn" onClick={() => void copy(evidence, "evidence")}>{t("复制事件证据")}</button>
+                {link && <button type="button" className="btn"
+                  onClick={() => void copy(link, "link")}>{t("复制事件链接")}</button>}
               </div>
             </div>
           </details>
