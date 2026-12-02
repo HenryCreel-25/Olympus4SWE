@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -13,8 +14,10 @@ from olympus.core.contracts import (
     ApprovalRecord,
     ApprovalTarget,
     DesignSpec,
+    DirectionDecision,
     GoalSpec,
     InputMaturity,
+    RouteOption,
     RunStatus,
     SpecStatus,
     StrictModel,
@@ -23,7 +26,14 @@ from olympus.core.contracts import (
 from olympus.core.control import RunControl
 from olympus.core.dag import validate_design_spec, validate_goal_spec
 from olympus.core.store import RunStore
-from olympus.harness.driver import DriverRegistry, ExecutionDriversConfig
+from olympus.harness.driver import (
+    AgentDriver,
+    DriverRegistry,
+    ExecutionDriversConfig,
+    ModelProviderFactory,
+    default_driver_factories,
+    resolve_driver_spec,
+)
 from olympus.harness.parsing import parse_model_json
 from olympus.harness.structured import run_structured_turn
 from olympus.providers.base import LLMProvider
@@ -31,7 +41,6 @@ from olympus.providers.types import ChatMessage
 from olympus.stages.common import (
     default_artifacts_root,
     format_workspace_inventory,
-    resolve_stage_driver,
 )
 from olympus.tools.aci import WorkspaceToolkit
 
@@ -405,6 +414,56 @@ def _classify(
     )
 
 
+def _format_direction_context(
+    *,
+    decision: DirectionDecision | None,
+    selected_option: RouteOption | None,
+    rejected_options: Sequence[RouteOption],
+) -> str:
+    if decision is None and selected_option is None:
+        return ""
+    lines = ["Stage 2 Selected Direction Context:"]
+    if decision is not None:
+        lines.append(f"- decision_id: {decision.decision_id}")
+        lines.append(f"- selected_option_id: {decision.selected_option_id}")
+        if decision.absorbed_points:
+            absorbed = json.dumps(decision.absorbed_points, ensure_ascii=False)
+            lines.append(f"- absorbed_points: {absorbed}")
+        if decision.instructions:
+            lines.append(f"- human_instructions: {decision.instructions}")
+        if decision.dissent_dispositions:
+            lines.append(
+                "- dissent_dispositions: "
+                + json.dumps(
+                    [rec.model_dump(mode="json") for rec in decision.dissent_dispositions],
+                    ensure_ascii=False,
+                )
+            )
+    if selected_option is not None:
+        lines.append(
+            "- selected_route: "
+            + json.dumps(selected_option.model_dump(mode="json"), ensure_ascii=False)
+        )
+    if rejected_options:
+        lines.append(
+            "- rejected_routes_and_costs (preserve relevant tradeoff costs in design_tradeoffs): "
+            + json.dumps(
+                [
+                    {
+                        "option_id": opt.option_id,
+                        "constraint_axis": opt.constraint_axis,
+                        "summary": opt.summary,
+                        "tradeoffs": opt.tradeoffs,
+                        "invalidated": opt.invalidated,
+                    }
+                    for opt in rejected_options
+                ],
+                ensure_ascii=False,
+            )
+        )
+    return "\n".join(lines) + "\n\n"
+
+
 class DesignStage:
     """White-box design synthesis bound to a frozen GoalSpec."""
 
@@ -417,12 +476,14 @@ class DesignStage:
         *,
         execution_drivers: ExecutionDriversConfig | None = None,
         driver_registry: DriverRegistry | None = None,
+        model_provider: ModelProviderFactory | None = None,
     ) -> None:
         self.store = store
         self.provider = provider
         self.workspace_root = Path(workspace_root).resolve()
         self.execution_drivers = execution_drivers or ExecutionDriversConfig.resolve()
         self.driver_registry = driver_registry
+        self.model_provider = model_provider
         self.artifacts_root = (
             artifacts_root
             if artifacts_root is not None
@@ -431,6 +492,17 @@ class DesignStage:
 
     def _run_dir(self, run_id: str) -> Path:
         return self.artifacts_root / run_id
+
+    def _resolve_driver(self, run_id: str) -> tuple[AgentDriver, str | None]:
+        spec = resolve_driver_spec(self.execution_drivers.stage_driver, provider=self.provider)
+        factories = default_driver_factories(
+            store=self.store,
+            run_id=run_id,
+            provider=self.provider,
+            execution_drivers=self.execution_drivers,
+            model_provider=self.model_provider,
+        )
+        return (self.driver_registry or DriverRegistry()).with_factories(factories).resolve(spec)
 
     def _require_confirmed_spec(self, run_id: str) -> GoalSpec:
         snap = self.store.get_run(run_id)
@@ -449,15 +521,20 @@ class DesignStage:
             )
         return spec
 
-    def propose_design(
+    def _synthesize_design(
         self,
+        *,
         run_id: str,
+        spec: GoalSpec,
+        user_prompt: str,
+        actor: str,
+        trace_name: str,
         auto_approve: bool = False,
         approver: str = "zeus",
+        selected_option_id: str | None = None,
+        decision_ref: str | None = None,
         max_steps: int = 16,
     ) -> DesignSpec:
-        """Draft a DesignSpec, repair it up to two times, then freeze it for review."""
-        spec = self._require_confirmed_spec(run_id)
         self.store.set_run_status(
             run_id,
             RunStatus.DESIGNING,
@@ -465,34 +542,20 @@ class DesignStage:
             stage="design",
             detail={"spec_id": spec.spec_id, "spec_hash": spec.content_hash},
         )
-        toolkit = WorkspaceToolkit(self.workspace_root, read_only=True)
-        driver, driver_model = resolve_stage_driver(
-            settings=self.execution_drivers,
-            registry=self.driver_registry,
-            provider=self.provider,
-            store=self.store,
-            run_id=run_id,
-        )
-        inventory = format_workspace_inventory(toolkit)
-        schema_json = json.dumps(DesignSpec.model_json_schema(), ensure_ascii=False)
-        trace_path = self._run_dir(run_id) / "traces" / "designer.jsonl"
-        base_prompt = (
-            f"Workspace root: {self.workspace_root}\n"
-            f"{inventory}\n"
-            f"Frozen GoalSpec:\n{spec.model_dump_json(indent=2)}\n\n"
-            f"GoalSpec markdown:\n{spec.to_markdown()}\n"
-            f"Set spec_id='{spec.spec_id}' and spec_hash='{spec.content_hash}'.\n"
-            f"Return DesignSpec JSON matching schema:\n{schema_json}"
-        )
+        driver, driver_model = self._resolve_driver(run_id)
+        trace_path = self._run_dir(run_id) / "traces" / f"{trace_name}.jsonl"
 
         def stamp_binding(candidate: DesignSpec) -> DesignSpec:
-            return candidate.model_copy(
-                update={
-                    "spec_id": spec.spec_id,
-                    "spec_hash": spec.content_hash,
-                    "status": SpecStatus.AWAITING_HUMAN,
-                }
-            )
+            updates: dict[str, Any] = {
+                "spec_id": spec.spec_id,
+                "spec_hash": spec.content_hash,
+                "status": SpecStatus.AWAITING_HUMAN,
+            }
+            if selected_option_id is not None:
+                updates["selected_option_id"] = selected_option_id
+            if decision_ref is not None:
+                updates["decision_ref"] = decision_ref
+            return candidate.model_copy(update=updates)
 
         def design_gate(candidate: DesignSpec) -> list[str]:
             return validate_design_spec(candidate, spec, strict_v2=True)
@@ -506,9 +569,9 @@ class DesignStage:
             store=self.store,
             run_id=run_id,
             workspace_root=self.workspace_root,
-            actor="design:architect",
+            actor=actor,
             system_prompt=_DESIGN_SYSTEM_PROMPT,
-            user_prompt=base_prompt,
+            user_prompt=user_prompt,
             model_cls=DesignSpec,
             trace_path=trace_path,
             max_steps=max_steps,
@@ -521,7 +584,6 @@ class DesignStage:
             validator=design_gate,
             on_validation_exhausted=raise_exhausted,
         )
-
         self.store.save_design(run_id, design, actor="design")
         self.store.set_run_status(
             run_id,
@@ -541,6 +603,88 @@ class DesignStage:
                 reason="auto_approve flag",
             )
         return design
+
+    def propose_design(
+        self,
+        run_id: str,
+        auto_approve: bool = False,
+        approver: str = "zeus",
+        max_steps: int = 16,
+        *,
+        decision: DirectionDecision | None = None,
+        selected_option: RouteOption | None = None,
+        rejected_options: Sequence[RouteOption] = (),
+    ) -> DesignSpec:
+        """Draft a DesignSpec, optionally anchored to a Stage 2 DirectionDecision."""
+        spec = self._require_confirmed_spec(run_id)
+        toolkit = WorkspaceToolkit(self.workspace_root, read_only=True)
+        inventory = format_workspace_inventory(toolkit)
+        schema_json = json.dumps(DesignSpec.model_json_schema(), ensure_ascii=False)
+        deliberation_block = _format_direction_context(
+            decision=decision,
+            selected_option=selected_option,
+            rejected_options=rejected_options,
+        )
+        base_prompt = (
+            f"Workspace root: {self.workspace_root}\n"
+            f"{inventory}\n"
+            f"Frozen GoalSpec:\n{spec.model_dump_json(indent=2)}\n\n"
+            f"GoalSpec markdown:\n{spec.to_markdown()}\n"
+            f"{deliberation_block}"
+            f"Set spec_id='{spec.spec_id}' and spec_hash='{spec.content_hash}'.\n"
+            f"Return DesignSpec JSON matching schema:\n{schema_json}"
+        )
+        return self._synthesize_design(
+            run_id=run_id,
+            spec=spec,
+            user_prompt=base_prompt,
+            actor="design:architect",
+            trace_name="designer",
+            auto_approve=auto_approve,
+            approver=approver,
+            selected_option_id=decision.selected_option_id if decision else None,
+            decision_ref=decision.decision_id if decision else None,
+            max_steps=max_steps,
+        )
+
+    def repair_design(
+        self,
+        *,
+        run_id: str,
+        message: str,
+        target_id: str | None = None,
+        max_steps: int = 16,
+    ) -> DesignSpec:
+        """Repair the current DesignSpec locally in response to human feedback."""
+        spec = self._require_confirmed_spec(run_id)
+        current: DesignSpec | None = self.store.get_run(run_id).get("design")
+        if current is None:
+            raise ValueError(f"Run {run_id} has no DesignSpec to repair.")
+        toolkit = WorkspaceToolkit(self.workspace_root, read_only=True)
+        inventory = format_workspace_inventory(toolkit)
+        schema_json = json.dumps(DesignSpec.model_json_schema(), ensure_ascii=False)
+        focus = f"Targeted item id: {target_id}\n" if target_id else ""
+        prompt = (
+            f"Workspace root: {self.workspace_root}\n"
+            f"{inventory}\n"
+            f"{focus}"
+            f"Human interjection feedback:\n{message.strip()}\n\n"
+            "Revise ONLY what is needed to satisfy the feedback while preserving unaffected "
+            "modules, interfaces, and chosen direction.\n"
+            f"Current DesignSpec:\n{current.model_dump_json(indent=2)}\n\n"
+            f"Frozen GoalSpec:\n{spec.model_dump_json(indent=2)}\n\n"
+            f"Return DesignSpec JSON matching schema:\n{schema_json}"
+        )
+        return self._synthesize_design(
+            run_id=run_id,
+            spec=spec,
+            user_prompt=prompt,
+            actor="design:repair",
+            trace_name="designer_repair",
+            selected_option_id=current.selected_option_id,
+            decision_ref=current.decision_ref,
+            max_steps=max_steps,
+        )
 
     def approve_design(
         self,

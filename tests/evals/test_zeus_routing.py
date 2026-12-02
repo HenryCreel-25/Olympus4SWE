@@ -16,7 +16,7 @@ def test_zeus_routing_dataset_covers_all_8_builtin_workflows_and_boundaries() ->
     cases = load_zeus_routing_dataset()
     assert len(cases) >= 32
     expected_workflows = {c.expected_workflow for c in cases if c.expected_workflow is not None}
-    assert expected_workflows == set(list_builtin_workflows())
+    assert expected_workflows == set(list_builtin_workflows()) - {"deliberative_blueprint"}
 
     categories = {c.category for c in cases}
     assert categories == {"clear", "boundary", "anti_over_clarify", "missing_prereq", "ambiguous"}

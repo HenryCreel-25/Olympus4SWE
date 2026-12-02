@@ -210,6 +210,7 @@ def test_all_six_builtin_workflows_have_complete_non_overlapping_manifests() -> 
     expected = {
         "full_sdlc_tdd": ("sdlc", "gated", "execute"),
         "product_blueprint": ("sdlc", "gated", "plan"),
+        "deliberative_blueprint": ("sdlc", "gated", "plan"),
         "repo_fast_patch": ("minimal", "autonomous_hard_stops", "execute"),
         "pstack_craft": ("pstack", "autonomous_hard_stops", "verify"),
         "pstack_arena": ("pstack", "autonomous_hard_stops", "verify"),

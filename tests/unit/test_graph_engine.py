@@ -172,6 +172,7 @@ def test_all_builtin_workflows_load_and_describe() -> None:
     names = list_builtin_workflows()
     assert set(names) == {
         "product_blueprint",
+        "deliberative_blueprint",
         "full_sdlc_tdd",
         "repo_fast_patch",
         "pstack_craft",

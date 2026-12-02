@@ -1,0 +1,126 @@
+name: deliberative_blueprint
+description: >-
+  Two-stage read-only multi-perspective blueprint pipeline: Stage 1 triangulates GoalSpec
+  across product, engineering, and qa perspectives; Stage 2 explores mutually exclusive
+  architecture routes through R0-R3 challenge and rebuttal, pauses at direction_gate for
+  human selection and dissent disposition, expands one DesignSpec, and stops after an
+  approved TaskPlan.
+family: sdlc
+autonomy: gated
+applicable_scenarios:
+  - high-uncertainty or ambiguous product scopes needing multi-perspective GoalSpec validation
+  - architecture RFCs and module design where competing structural routes carry distinct tradeoffs
+anti_patterns:
+  - code implementation, patch writing, or runtime test execution
+  - small single-file repository fixes with obvious scope
+stop_after: plan
+topology: modular_product
+gate_policy:
+  gate_spec: require_human
+  gate_direction: require_human
+  gate_design: require_human
+  gate_plan: require_human
+nodes:
+  - name: intake
+    type: intake_triage
+  - name: align
+    type: align_goal
+    params:
+      strict_canonical: true
+      critique: false
+  - name: critic
+    type: critic_parallel
+    params:
+      deliberation: true
+  - name: gate_spec
+    type: human_gate
+    params:
+      gate: spec
+  - name: deliberate_design
+    type: design_deliberate
+  - name: gate_direction
+    type: direction_gate
+    params:
+      gate: direction
+  - name: design
+    type: design_spec
+  - name: validate_design
+    type: validate_design
+  - name: gate_design
+    type: human_gate
+    params:
+      gate: design
+  - name: plan
+    type: pm_decompose
+    params:
+      use_design: true
+  - name: validate_plan
+    type: validate_plan
+  - name: gate_plan
+    type: human_gate
+    params:
+      gate: plan
+edges:
+  - source: START
+    target: intake
+  - source: align
+    target: critic
+  - source: critic
+    target: gate_spec
+  - source: gate_spec
+    target: deliberate_design
+  - source: deliberate_design
+    target: gate_direction
+  - source: gate_direction
+    target: design
+  - source: design
+    target: validate_design
+  - source: gate_design
+    target: plan
+  - source: plan
+    target: validate_plan
+  - source: gate_plan
+    target: END
+routers:
+  - at: intake
+    key: route
+    default: align
+    rules:
+      design_ready: validate_design
+      goal_ready: gate_spec
+      raw: align
+  - at: align
+    key: route
+    default: critic
+    rules:
+      blocked: gate_spec
+      ready: critic
+  - at: critic
+    key: route
+    default: gate_spec
+    rules:
+      blocked: gate_spec
+      ready: gate_spec
+  - at: gate_direction
+    key: route
+    default: design
+    rules:
+      selected: design
+      awaiting: END
+  - at: validate_design
+    key: route
+    default: gate_design
+    rules:
+      ok: gate_design
+      fail: END
+  - at: validate_plan
+    key: route
+    default: gate_plan
+    rules:
+      ok: gate_plan
+      fail: END
+gates:
+  approve_spec: true
+  approve_direction: true
+  approve_design: true
+  approve_plan: true

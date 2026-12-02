@@ -34,6 +34,7 @@ from olympus.providers.base import LLMProvider
 from olympus.stages.align import AlignStage
 from olympus.stages.arena import ArenaStage
 from olympus.stages.craft import CraftPause, CraftStage
+from olympus.stages.deliberation import DeliberationStage, DirectionBlockedError
 from olympus.stages.design import DesignStage, triage_input
 from olympus.stages.hillclimb import HillclimbPause, HillclimbStage
 from olympus.stages.orchestrate import OrchestrateStage
@@ -47,6 +48,8 @@ _NODE_TYPES: tuple[str, ...] = (
     "intake_triage",
     "align_goal",
     "critic_parallel",
+    "design_deliberate",
+    "direction_gate",
     "design_spec",
     "validate_design",
     "pm_decompose",
@@ -250,6 +253,19 @@ def _design_stage(runtime: WorkflowRuntime) -> DesignStage:
         artifacts_root=runtime.artifacts_root,
         execution_drivers=runtime.execution_drivers,
         driver_registry=runtime.driver_registry,
+        model_provider=runtime.model_provider,
+    )
+
+
+def _deliberation_stage(runtime: WorkflowRuntime) -> DeliberationStage:
+    return DeliberationStage(
+        store=runtime.store,
+        provider=runtime.provider,
+        workspace_root=runtime.workspace_root,
+        artifacts_root=runtime.artifacts_root,
+        execution_drivers=runtime.execution_drivers,
+        driver_registry=runtime.driver_registry,
+        model_provider=runtime.model_provider,
     )
 
 
@@ -367,16 +383,106 @@ def _node_critique(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str
     }
 
 
+def _node_design_deliberate(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    del params
+    runtime = _runtime(state)
+    run_id = _run_id(state)
+    delib = _deliberation_stage(runtime)
+    snap = runtime.store.get_run(run_id)
+    spec: GoalSpec | None = snap["spec"]
+    existing = delib.load_state(run_id)
+    if existing is not None and spec is not None and existing.spec_hash == spec.content_hash:
+        return {"deliberation": existing.model_dump(mode="json"), "route": "ready"}
+    try:
+        delib_state = delib.run_deliberation(run_id=run_id, max_steps=runtime.max_steps)
+    except Exception as exc:  # noqa: BLE001 - surfaced as a clean graph pause
+        raise GraphPaused(
+            "deliberate_design",
+            str(exc),
+            {"route": "blocked", "pause_kind": "blocked"},
+        ) from exc
+    return {"deliberation": delib_state.model_dump(mode="json"), "route": "ready"}
+
+
+def _node_direction_gate(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    runtime = _runtime(state)
+    run_id = _run_id(state)
+    pause_node = str(params.get("_node_name") or "gate_direction")
+    auto = _gate_auto(runtime) or not bool(params.get("enabled", True))
+    delib = _deliberation_stage(runtime)
+    delib_state = delib.load_state(run_id)
+    spec: GoalSpec | None = runtime.store.get_run(run_id).get("spec")
+    if delib_state is None or spec is None or delib_state.spec_hash != spec.content_hash:
+        raise GraphPaused(
+            pause_node,
+            "Stage 2 deliberation has not produced route options for the current GoalSpec",
+            {"route": "awaiting", "pause_kind": "direction"},
+        )
+    decision = delib_state.decision
+    if decision is not None and decision.spec_hash == delib_state.spec_hash:
+        chosen = next(
+            (opt for opt in delib_state.options if opt.option_id == decision.selected_option_id),
+            None,
+        )
+        blocking = pending_blocking_challenge_ids(delib_state.review.challenges)
+        if chosen is not None and not chosen.invalidated and not blocking:
+            return {
+                "direction_decision": decision.model_dump(mode="json"),
+                "route": "selected",
+            }
+    policy = runtime.gate_policy or params.get("_stage_policy")
+    gate_decision = "await_human"
+    if not auto and policy is not None:
+        gate_decision = policy("direction", delib_state.review, runtime, run_id)
+    if (auto or gate_decision == "auto_approve") and not pending_blocking_challenge_ids(
+        delib_state.review.challenges
+    ):
+        first_valid = next((opt for opt in delib_state.options if not opt.invalidated), None)
+        if first_valid is not None:
+            try:
+                auto_decision = delib.select_direction(
+                    run_id,
+                    selected_option_id=first_valid.option_id,
+                    actor=runtime.approver,
+                )
+                return {
+                    "direction_decision": auto_decision.model_dump(mode="json"),
+                    "route": "selected",
+                }
+            except DirectionBlockedError:
+                pass
+    raise GraphPaused(
+        pause_node,
+        "Stage 2 direction selection is awaiting human input",
+        {"route": "awaiting", "pause_kind": "direction"},
+    )
+
+
 def _node_design(state: dict[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
     del params
     runtime = _runtime(state)
     run_id = _run_id(state)
+    delib_state = _deliberation_stage(runtime).load_state(run_id)
+    decision = delib_state.decision if delib_state is not None else None
+    selected_opt = (
+        next((o for o in delib_state.options if o.option_id == decision.selected_option_id), None)
+        if delib_state is not None and decision is not None
+        else None
+    )
+    rejected = (
+        [o for o in delib_state.options if o.option_id != decision.selected_option_id]
+        if delib_state is not None and decision is not None
+        else ()
+    )
     try:
         design = _design_stage(runtime).propose_design(
             run_id,
             auto_approve=False,
             approver=runtime.approver,
             max_steps=runtime.max_steps,
+            decision=decision,
+            selected_option=selected_opt,
+            rejected_options=rejected,
         )
     except Exception as exc:  # noqa: BLE001 - surfaced as a clean graph pause
         raise GraphPaused(
@@ -923,6 +1029,8 @@ _HANDLERS: dict[str, Callable[[dict[str, Any], Mapping[str, Any]], dict[str, Any
     "intake_triage": _node_intake,
     "align_goal": _node_align,
     "critic_parallel": _node_critique,
+    "design_deliberate": _node_design_deliberate,
+    "direction_gate": _node_direction_gate,
     "design_spec": _node_design,
     "validate_design": _node_validate_design,
     "pm_decompose": _node_pm_decompose,
@@ -976,8 +1084,9 @@ def build_graph(definition: WorkflowDefinition, *, runtime: WorkflowRuntime | No
                 f"Known types: {', '.join(_NODE_TYPES)}"
             )
         params: dict[str, Any] = dict(node_def.params)
-        if node_def.type == "human_gate":
-            gate_name = str(params.get("gate", "spec"))
+        if node_def.type in ("human_gate", "direction_gate"):
+            default_gate = "direction" if node_def.type == "direction_gate" else "spec"
+            gate_name = str(params.get("gate", default_gate))
             params.setdefault("enabled", gate_flags.get(f"approve_{gate_name}", True))
             params.setdefault("_node_name", node_def.name)
             if definition.gate_policy is not None:
