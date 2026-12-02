@@ -3,7 +3,7 @@ import { Fragment } from "react";
 import { localized, useT } from "../i18n";
 import type { Workbench, WorkbenchState } from "../state/workbench";
 import { statusMeta, VIEWS, type View } from "../lib/labels";
-import { StatCells } from "./ui";
+import { Badge, StatCells } from "./ui";
 
 const VIEW_LABELS: Record<View, string> = localized({
   topology: "工作流",
@@ -40,6 +40,7 @@ export function StageHeader({ workbench, state, onReplay }: {
   const hasTasks = Boolean(projection?.dag.nodes.length);
   const showPause = Boolean(projection && hasTasks && (projection.status === "running" || paused));
   const canReopen = Boolean(projection && projection.status === "completed");
+  const hasFailedDeliveryCriteria = (projection?.delivery_acceptance?.counts.failed ?? 0) > 0;
   const stages = projection?.stage_pipeline || [];
   return (
     <header className="stage-head">
@@ -51,6 +52,9 @@ export function StageHeader({ workbench, state, onReplay }: {
           <span className="badge" data-variant={runMeta?.variant || "muted"} id="run-kicker">
             {runMeta ? `${runMeta.glyph} ${runMeta.label}` : t("准备就绪")}
           </span>
+          {hasFailedDeliveryCriteria && (
+            <Badge variant="bad" id="run-delivery-outcome">{t("✕ 交付未通过")}</Badge>
+          )}
           <span className="badge" data-variant="warn" id="run-connection" role="status" hidden={!connection}>
             {connection}
           </span>

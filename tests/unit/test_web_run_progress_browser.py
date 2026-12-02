@@ -8,6 +8,7 @@ import sqlite3
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -32,6 +33,7 @@ from olympus.core.contracts import (
     TaskStatus,
 )
 from olympus.core.store import RunStore
+from olympus.harness.delivery import DELIVERY_EVENT
 from olympus.web.demos import seed_demo_runs
 from olympus.web.server import AriadneApp, create_fastapi_app
 
@@ -1348,14 +1350,22 @@ def test_board_compares_only_selected_runs_and_opens_recorded_evidence(workbench
 
 
 def test_architecture_graph_opens_bound_module_interface_and_task_evidence(workbench, browser):
-    store, _, url = workbench
+    store, campus, url = workbench
     run_id, design = _save_architecture_graph_fixture(store)
     page = browser.new_page(viewport={"width": 1600, "height": 1000})
     writes = []
     page.on("request", lambda request: writes.append(request.method)
             if request.url.startswith(f"{url}/api/") and request.method != "GET" else None)
-    page.goto(f"{url}/?run={run_id}&lang=en#design")
     expect = playwright.expect
+    page.goto(f"{url}/?run={campus}&lang=en#design")
+    expect(page.locator("#design-badge")).to_have_text("GoalSpec v2")
+    expect(page.locator("#design-body").get_by_role("status")).to_contain_text(
+        "This run has no saved DesignSpec.",
+    )
+    expect(page.get_by_role("group", name="Module and interface graph")).to_have_count(0)
+    page.get_by_role("button", name="Browse other runs").click()
+    expect(page.locator("#oracle-board")).to_be_visible()
+    page.goto(f"{url}/?run={run_id}&lang=en#design")
     section = page.get_by_role("region", name="Modules and interfaces")
     graph = section.get_by_role("group", name="Module and interface graph")
     show_graph = section.get_by_role("button", name="Module dependency graph")
@@ -1433,6 +1443,95 @@ def test_architecture_graph_opens_bound_module_interface_and_task_evidence(workb
     picker.select_option("module:CATALOG")
     expect(details).to_contain_text("No task plan is bound to this design version.")
     expect(details.get_by_role("button", name=re.compile(r"^Open task "))).to_have_count(0)
+    assert not writes
+
+
+def test_traceability_filters_requirements_and_opens_their_exact_evidence(
+    workbench, browser, tmp_path,
+):
+    store, _, url = workbench
+    design_run, _ = _save_architecture_graph_fixture(store)
+    delivery_run = "run-delivery-acceptance"
+    plan = store.get_run(delivery_run)["plan"]
+    assert plan is not None
+    receipt_id = "delivery-123456789abc"
+    delivery_version = "sha256:" + "a" * 64
+    receipt_dir = tmp_path / ".olympus" / "runs" / delivery_run / "artifacts" / receipt_id
+    receipt_dir.mkdir(parents=True)
+    results = []
+    for position, check in enumerate(plan.delivery_checks, start=1):
+        exit_code = int(position == 2)
+        log = f"command: {check.command}\nexit_code: {exit_code}\n".encode()
+        (receipt_dir / f"check-{position}.log").write_bytes(log)
+        results.append({
+            "requirement_id": check.requirement_id,
+            "criterion_index": check.criterion_index,
+            "delivery_version": delivery_version,
+            "exit_code": exit_code,
+            "log_hash": sha256(log).hexdigest(),
+        })
+    store.append_event(
+        run_id=delivery_run, stage="verify", actor="chronos", event_type=DELIVERY_EVENT,
+        payload={
+            "plan_hash": plan.content_hash, "spec_hash": plan.spec_hash, "receipt_id": receipt_id,
+            "delivery_version": delivery_version, "results": results,
+        },
+    )
+    page = browser.new_page(viewport={"width": 1600, "height": 1000})
+    writes = []
+    page.on("request", lambda request: writes.append(request.method)
+            if request.url.startswith(f"{url}/api/") and request.method != "GET" else None)
+    expect = playwright.expect
+    page.goto(f"{url}/?run={delivery_run}&lang=en#matrix")
+    matrix = page.locator("#view-matrix")
+    filters = matrix.get_by_role("group", name="Filter by verification status")
+    all_requirements = filters.get_by_role("button", name="All requirements 2")
+    failed = filters.get_by_role("button", name="✕ Failed 1")
+    expect(all_requirements).to_have_attribute("aria-pressed", "true")
+    expect(matrix.locator("#matrix-tbody tr")).to_have_count(2)
+    expect(page.locator("#run-delivery-outcome")).to_have_text("✕ Delivery failed")
+    failed.click()
+    expect(failed).to_have_attribute("aria-pressed", "true")
+    expect(matrix.locator("#matrix-tbody th")).to_have_text(["ANNOUNCEMENT"])
+    row = matrix.locator("#matrix-tbody tr")
+    row.get_by_text("Acceptance criteria (2)", exact=True).click()
+    expect(row.locator(".matrix-criteria li")).to_have_count(2)
+    evidence = row.get_by_role("button", name="View evidence · ANNOUNCEMENT · Criterion 2")
+    evidence.click()
+    expect(page.locator("#dock-title")).to_have_text("ANNOUNCEMENT · Criterion 2")
+    expect(page.locator("#dock")).to_contain_text("公告文本包含支持邮箱")
+    expect(page.locator("#dock")).to_contain_text("exit code")
+    page.locator("#btn-dock-close").click()
+    expect(evidence).to_be_focused()
+    assert page.url.endswith("#matrix")
+    row.get_by_role("button", name="ANNOUNCEMENT", exact=True).click()
+    expect(page.locator("#dock-title")).to_have_text("ANNOUNCEMENT · 交付示例公告")
+    page.locator("#btn-dock-close").click()
+
+    filters.get_by_role("button", name="⚠ Human-accepted 1").click()
+    expect(matrix.locator("#matrix-tbody th")).to_have_text(["MOBILE"])
+    page.set_viewport_size({"width": 460, "height": 900})
+    row = matrix.locator("#matrix-tbody tr")
+    row.get_by_text("Acceptance criteria (1)", exact=True).click()
+    expect(row.locator(".matrix-criteria li")).to_contain_text("窄屏浏览公告时无需横向滚动")
+    expect(row.get_by_role("button", name=re.compile("View evidence"))).to_have_count(0)
+    cell = row.locator("td[data-column]").first
+    assert cell.evaluate("(node) => getComputedStyle(node, '::before').content") == (
+        f'"{cell.get_attribute("data-column")}"'
+    )
+
+    page.set_viewport_size({"width": 1600, "height": 1000})
+    page.goto(f"{url}/?run={design_run}&lang=en#matrix")
+    expect(page.locator("#run-delivery-outcome")).to_have_count(0)
+    module = matrix.locator('[data-jump-design="CATALOG"]')
+    expect(module).to_have_count(1)
+    module.click()
+    details = page.get_by_role("region", name="Architecture details")
+    expect(details.get_by_role("heading", name="Architecture details")).to_be_focused()
+    expect(details.get_by_label("Find a module or interface")).to_have_value("module:CATALOG")
+    expect(page.locator('[data-module-id="CATALOG"]')).to_have_attribute("aria-pressed", "true")
+    details.get_by_role("button", name="Open task T01").click()
+    expect(page.locator("#dock-title")).to_contain_text("T01")
     assert not writes
 
 

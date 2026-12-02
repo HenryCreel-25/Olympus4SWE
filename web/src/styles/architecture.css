@@ -42,6 +42,7 @@
 }
 .architecture-canvas {
   display: flex;
+  align-self: start;
   flex-direction: column;
   min-inline-size: 0;
   padding: var(--space-2);

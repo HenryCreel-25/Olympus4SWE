@@ -186,6 +186,7 @@ export interface WorkbenchState {
   projection: RunProjection | null;
   view: View;
   eventFocus: { runId: string; seq: number } | null;
+  designFocus: { runId: string; designHash: string; moduleId: string } | null;
   selectedTaskId: string | null;
   workflowNode: string | null;
   deliveryEvidence: DeliverySelection | null;
@@ -358,6 +359,7 @@ export class Workbench {
     this.state = {
       activeSurface: queryRun ? "oracle" : "board",
       eventFocus: queryRun && event !== undefined ? { runId: queryRun, seq: event } : null,
+      designFocus: null,
       workspaces: [],
       selectedWorkspaceId: null,
       boardModeFilter: "all",
@@ -1002,11 +1004,20 @@ export class Workbench {
     if (url.href !== window.location.href) window.history.replaceState(window.history.state, "", url);
   }
 
-  setView(view: View): void {
+  setView(view: View, designFocus: WorkbenchState["designFocus"] = null): void {
     this.state.view = view;
     this.state.eventFocus = null;
+    this.state.designFocus = designFocus;
     this.syncUrl();
     this.commit();
+  }
+
+  openDesignModule(moduleId: string): void {
+    const { projection, runId } = this.state;
+    const design = projection?.design;
+    if (!runId || projection?.run_id !== runId || !design?.modules.some(module => module.id === moduleId)) return;
+    this.setView("design", { runId, designHash: design.content_hash, moduleId });
+    byId("architecture-detail-title")?.focus();
   }
 
   setTheme(theme: Theme): void {

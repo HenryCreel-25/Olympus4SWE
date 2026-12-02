@@ -232,8 +232,9 @@ const IMPACTS: Record<string, string> = localized({
   rollback: "回滚",
 });
 
-export function DesignSpecCard({ design, projection, active, onTask }: {
+export function DesignSpecCard({ design, projection, active, onTask, initialModuleId }: {
   design: DesignSpec; projection: RunProjection; active: boolean; onTask: (id: string) => void;
+  initialModuleId?: string;
 }) {
   const t = useT();
   const invariants = design.shared_invariants || [];
@@ -253,6 +254,9 @@ export function DesignSpecCard({ design, projection, active, onTask }: {
       note={t("{count} 个模块", { count: (design.modules || []).length })}
       id="run-design-detail"
     >
+      <DesignArchitecture key={JSON.stringify([projection.run_id, design.content_hash, initialModuleId])}
+        design={design} projection={projection} active={active} table={<DesignStructure design={design} />}
+        onTask={onTask} initialModuleId={initialModuleId} />
       <KeyValues>
         <Row label={t("架构摘要")}>
           {design.architecture_summary}{" "}
@@ -310,8 +314,6 @@ export function DesignSpecCard({ design, projection, active, onTask }: {
           </p>
         </Card>
       )}
-      <DesignArchitecture key={projection.run_id + ":" + design.content_hash} design={design}
-        projection={projection} active={active} table={<DesignStructure design={design} />} onTask={onTask} />
       <Card title={t("风险与取舍")}>
         <ul className="spec-list">
           {tradeoffs.length || risks.length ? (

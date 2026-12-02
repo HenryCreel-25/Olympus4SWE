@@ -142,7 +142,7 @@ export function App({ workbench }: { workbench: Workbench }) {
             </div>
             <TopologyView workbench={workbench} state={state} />
             <DesignView state={state} workbench={workbench} />
-            <MatrixView workbench={workbench} state={state} />
+            <MatrixView key={state.runId} workbench={workbench} state={state} />
             <WaterfallView state={state} workbench={workbench} onReplay={openReplay} />
             {state.view === "events" && projection && (
               <EventBrowser key={`${projection.run_id}:${eventSeq ?? ""}`} projection={projection}

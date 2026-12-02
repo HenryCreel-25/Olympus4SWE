@@ -18,11 +18,50 @@ table:is(.matrix-table, .model-settlement-table) {
   font-size: var(--text-sm);
 }
 
-table.matrix-table {
-  --label-2: "来源与需求描述";
-  --label-3: "设计模块";
-  --label-4: "承接任务";
-  --label-5: "验收状态与证据";
+.matrix-filters, .matrix-criterion-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.matrix-filters {
+  margin-block-end: var(--space-3);
+}
+
+.matrix-filters .btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--surface-raised);
+}
+
+.matrix-evidence {
+  margin-block-start: var(--space-2);
+}
+
+.matrix-evidence summary {
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.matrix-criteria {
+  display: grid;
+  gap: var(--space-2);
+  margin-block: var(--space-2) 0;
+  padding: 0;
+  list-style: none;
+}
+
+.matrix-criteria li {
+  padding: var(--space-2);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--surface-sunk);
+  overflow-wrap: anywhere;
+}
+
+.matrix-criteria p {
+  margin-block: var(--space-1);
 }
 
 table.matrix-table caption {
@@ -108,32 +147,8 @@ table:is(.matrix-table, .model-settlement-table) tbody tr:hover {
     padding-block: var(--space-1);
   }
 
-  table.matrix-table td:nth-child(2)::before {
-    content: var(--label-2) "：";
-    display: block;
-    font-size: var(--text-xs);
-    letter-spacing: var(--tracking-label);
-    color: var(--text-muted);
-  }
-
-  table.matrix-table td:nth-child(3)::before {
-    content: var(--label-3) "：";
-    display: block;
-    font-size: var(--text-xs);
-    letter-spacing: var(--tracking-label);
-    color: var(--text-muted);
-  }
-
-  table.matrix-table td:nth-child(4)::before {
-    content: var(--label-4) "：";
-    display: block;
-    font-size: var(--text-xs);
-    letter-spacing: var(--tracking-label);
-    color: var(--text-muted);
-  }
-
-  table.matrix-table td:nth-child(5)::before {
-    content: var(--label-5) "：";
+  table.matrix-table td[data-column]::before {
+    content: attr(data-column);
     display: block;
     font-size: var(--text-xs);
     letter-spacing: var(--tracking-label);

@@ -9,12 +9,15 @@ import { ArchitectureGraphHost } from "./GraphHost";
 import { Badge, KeyValues, Notice, Row } from "./ui";
 import "../styles/architecture.css";
 
-export function DesignArchitecture({ design, projection, active, table, onTask }: {
+export function DesignArchitecture({ design, projection, active, table, onTask, initialModuleId }: {
   design: DesignSpec; projection: RunProjection; active: boolean; table: ReactNode; onTask: (id: string) => void;
+  initialModuleId?: string;
 }) {
   const t = useT();
   const [graph, setGraph] = useState(true);
-  const [selection, setSelection] = useState<ArchitectureSelection>();
+  const [selection, setSelection] = useState<ArchitectureSelection | undefined>(
+    initialModuleId ? { kind: "module", id: initialModuleId } : undefined,
+  );
   const structure = useMemo(() => designStructure(design), [design]);
   const module = selection?.kind === "module" ? structure.modules.get(selection.id) : undefined;
   const contract = selection?.kind === "interface" ? structure.contracts.get(selection.id) : undefined;
@@ -56,7 +59,7 @@ export function DesignArchitecture({ design, projection, active, table, onTask }
       </div>
       <section className="architecture-details" aria-labelledby="architecture-detail-title">
         <header className="architecture-inspector-header">
-          <h4 id="architecture-detail-title">{t("架构关系详情")}</h4>
+          <h4 id="architecture-detail-title" tabIndex={-1}>{t("架构关系详情")}</h4>
           <label className="architecture-picker">
             {t("定位模块或接口")}
             <select className="field" value={selected} onChange={event => {

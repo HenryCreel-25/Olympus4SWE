@@ -91,12 +91,19 @@ export const EN: Record<string, string> = {
   // ── DesignView ─────────────────────────────────────────────────────────
   "架构规格": "Design specs",
   "等待规格": "Awaiting spec",
+  "此运行尚未保存 DesignSpec。请选择有设计规格的运行查看模块依赖图。":
+    "This run has no saved DesignSpec. Open a run with a design spec to view its module dependency graph.",
+  "查看其他运行": "Browse other runs",
   "当前运行尚未生成 GoalSpec / DesignSpec。先新建编排提交需求，或批准当前关口后继续推进。":
     "This run has not produced a GoalSpec / DesignSpec yet. Issue an Oracle first, or approve the current gate to continue.",
 
   // ── MatrixView ─────────────────────────────────────────────────────────
   "需求追踪矩阵": "Traceability matrix",
-  "需求验证状态汇总": "Requirement verification summary",
+  "筛选需求验证状态": "Filter by verification status",
+  "全部需求 {count}": "All requirements {count}",
+  "查看 {count} 条验收条件": "Acceptance criteria ({count})",
+  "没有符合当前状态的需求。": "No requirements match this status.",
+  "当前运行尚未记录可追踪的需求。": "No traceable requirements have been recorded for this run.",
   "✓ 已验证 {count}": "✓ Verified {count}",
   "▶ 验证中 {count}": "▶ Verifying {count}",
   "✕ 失败 {count}": "✕ Failed {count}",
