@@ -2721,19 +2721,86 @@ def test_pi_pstack_skill_arm_injection_pricing_and_head_to_head_scorecard(tmp_pa
     assert fp_pure_before == fp_pure_after
     assert fp_skill_before != fp_skill_after
 
-    # Pricing lookup handles provider-prefixed keys even when model ID itself contains '/'.
+    # Pricing lookup handles provider-prefixed keys even when model ID itself contains '/',
+    # without conflating distinct vendor namespaces (vendor-a/model-v1 != acme/vendor-b/model-v1).
     slash_ev = DockerWorkflowEvaluator(
         EvalRunOptions(
             output_dir=tmp_path / "out-slash",
             source_root=src_root,
             pricing_by_model={
-                "acme/vendor/model-v1": ModelPricing(
+                "acme/vendor-b/model-v1": ModelPricing(
                     input_per_1m=1.5, output_per_1m=3.0, currency="CNY"
                 )
             },
         ),
         cli=DockerCli(runner=fake_docker),
     )
-    resolved_price = slash_ev._resolve_pricing("vendor/model-v1", provider="acme")
+    resolved_price = slash_ev._resolve_pricing("vendor-b/model-v1", provider="acme")
     assert resolved_price is not None
     assert resolved_price.input_per_1m == 1.5
+    assert slash_ev._resolve_pricing("vendor-a/model-v1") is None
+    assert slash_ev._resolve_pricing("vendor-a/model-v1", provider="acme") is None
+    # Explicit provider must never strip an unrelated namespace segment.
+    ns_ev = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-ns",
+            source_root=src_root,
+            pricing_by_model={
+                "vendor-b/model-v1": ModelPricing(
+                    input_per_1m=2.0, output_per_1m=4.0, currency="CNY"
+                )
+            },
+        ),
+        cli=DockerCli(runner=fake_docker),
+    )
+    assert ns_ev._resolve_pricing("vendor-a/vendor-b/model-v1", provider="acme") is None
+    assert ns_ev._resolve_pricing("vendor-a/vendor-b/model-v1") is None
+    assert ns_ev._resolve_pricing("acme/vendor-b/model-v1", provider="acme") is not None
+
+    # Stderr redaction in _run_pure_pi_agent occurs BEFORE 400-char tail truncation and
+    # _tail never slices mid-<REDACTED>, preventing fragments or <REDACTED>ACTED> artifacts.
+    long_secret = "tok-long-secret-" + ("Z" * 80)
+    long_stderr = ("x" * 1000) + long_secret + ("y" * 391)
+
+    def fake_fail_docker(
+        argv: list[str],
+        *,
+        input: Any = None,
+        capture_output: bool = True,
+        text: bool = True,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del input, capture_output, text, timeout
+        cmd_str = argv[-1]
+        if "# OLYMPUS_PURE_PI_RUN" in cmd_str:
+            return subprocess.CompletedProcess(argv, 1, "", long_stderr)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    fail_trial_dir = tmp_path / "fail-redaction-trial"
+    fail_trial_dir.mkdir()
+    fail_container = DockerWorkflowContainer(
+        name="cid-fail",
+        image="example/bench:latest",
+        cli=DockerCli(runner=fake_fail_docker),
+    )
+    fail_outcome = asyncio.run(
+        slash_ev._run_pure_pi_agent(
+            container=fail_container,
+            trial_dir=fail_trial_dir,
+            workspace="/workspace/repo",
+            pi_bin="/tmp/olympus-pi/bin/pi",
+            arm=arms[0],
+            gateway=resolve_pure_pi_gateway(
+                arms[0], providers_file=providers_file, container_envs={}
+            ),
+            agent_timeout=30.0,
+            secrets=(long_secret, "RED"),
+        )
+    )
+    assert "Z" * 20 not in fail_outcome.envelope.error
+    assert "ACTED>" not in fail_outcome.envelope.error
+    assert "<<REDACTED>" not in fail_outcome.envelope.error
+    fail_env_text = (fail_trial_dir / "envelope.json").read_text(encoding="utf-8")
+    assert "Z" * 20 not in fail_env_text
+    assert "ACTED>" not in fail_env_text
+    assert "<<REDACTED>" not in fail_env_text
