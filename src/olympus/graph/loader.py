@@ -71,6 +71,16 @@ WorkflowAutonomy = Literal["gated", "autonomous_hard_stops", "read_only"]
 WorkflowStopAfter = Literal["goal", "design", "plan", "execute", "verify", "report"]
 WorkflowGod = Literal["prometheus", "athena", "hephaestus", "momus", "argus"]
 
+# Grandfathered builtin workflow hashes kept resumable across deliberate topology slimming.
+_LEGACY_COMPATIBLE_WORKFLOW_HASHES: dict[str, frozenset[str]] = {
+    "pstack_bugfix": frozenset(
+        {
+            "sha256:de29f255ff0c64f35d9060e199d66a3d938d8e5cbcd4b6a33e7239ffb02c8dbe",
+            "sha256:80113e28e2fabda672bc775ff318871f7b1dae82759865fa0afcdac95837b51d",
+        }
+    ),
+}
+
 
 def _is_none(value: object) -> bool:
     return value is None
@@ -176,6 +186,21 @@ class WorkflowDefinition(StrictModel):
     def content_hash(self) -> str:
         """Return the legacy full-model SHA-256 fingerprint for backward-compatible resume."""
         return content_hash(self.model_dump(mode="json"))
+
+    def compatible_hashes(self) -> set[str]:
+        """Return current and explicitly grandfathered builtin workflow hashes for resume.
+
+        Grandfathered hashes apply ONLY when this definition matches the current builtin
+        executable graph of the same name (never to an unrelated custom YAML sharing the name).
+        """
+        current_exec = self.execution_hash()
+        hashes = {current_exec, self.content_hash}
+        legacy = _LEGACY_COMPATIBLE_WORKFLOW_HASHES.get(self.name)
+        if legacy and (WORKFLOW_DIR / f"{self.name}.yaml").is_file():
+            builtin_def = load_workflow(self.name)
+            if builtin_def.execution_hash() == current_exec:
+                hashes.update(legacy)
+        return hashes
 
     def uses_sdlc_artifacts(self) -> bool:
         """Return whether this workflow executes legacy SDLC artifact nodes."""
@@ -834,6 +859,7 @@ def _node_build_direct(state: dict[str, Any], params: Mapping[str, Any]) -> dict
             skill_refs=tuple(params.get("_node_skill_refs") or ()),
             strict_scope=bool(params.get("strict_scope", True)),
             failing_test_first=bool(params.get("failing_test_first", False)),
+            require_sketch=bool(params.get("require_sketch", True)),
             max_diff_gate_retries=int(params.get("max_diff_gate_retries", 2)),
             max_steps=_craft_step_budget(params, runtime, 24, use_worker_steps=True),
         )
@@ -877,6 +903,7 @@ def _node_interrogate_review(
             enable_thermo=bool(params.get("enable_thermo", False)),
             max_cycles=max_cycles,
             max_steps=_craft_step_budget(params, runtime, 6),
+            skip_if_empty_diff=bool(params.get("skip_if_empty_diff", False)),
         )
     except CraftPause as paused:
         raise GraphPaused(paused.node_name, paused.reason, paused.state_updates) from paused
@@ -971,6 +998,7 @@ def _node_verify_surface(state: dict[str, Any], params: Mapping[str, Any]) -> di
             role=str(params.get("_node_role") or "verifier"),
             commands=commands,
             apply_to_workspace=runtime.apply_to_workspace,
+            require_commands=bool(params.get("require_commands", True)),
             timeout_s=int(params.get("timeout_s", 120)),
         )
     except CraftPause as paused:
