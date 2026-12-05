@@ -11,6 +11,8 @@ from typing import Any
 import pytest
 
 from tests.evals.benchmarks.docker_workflow_eval import (
+    DEFAULT_GATEWAY_RELAY_CONTAINER_DIR,
+    DEFAULT_NETWORK_MODE,
     DEFAULT_PURE_PI_CFG_DIR,
     DEFAULT_PURE_PI_EVENTS_PATH,
     DEFAULT_PURE_PI_SKILLS_PROMPT_PATH,
@@ -23,7 +25,12 @@ from tests.evals.benchmarks.docker_workflow_eval import (
     DockerWorkflowEvaluator,
     EvalRunOptions,
     HostPiLayout,
+    LocalGatewayRelay,
+    LocalGatewayTarget,
     ModelPricing,
+    StallDetectionConfig,
+    StallMonitor,
+    StallProbeSnapshot,
     TrialResult,
     WorkflowArmSpec,
     _arm_needs_pi,
@@ -34,24 +41,32 @@ from tests.evals.benchmarks.docker_workflow_eval import (
     _redact_structure,
     _redact_text,
     build_arg_parser,
+    build_gateway_relay_command,
+    build_git_sanitize_command,
     build_node_trace_command,
     build_patch_capture_command,
     build_pure_pi_command,
     build_pure_pi_events_read_command,
     build_session_start_command,
+    build_stall_probe_command,
     build_terminate_pgid_command,
     classify_failure,
+    discover_local_gateway_targets,
     discover_tasks,
     effective_subprocess_timeout,
+    extract_error_signature,
     format_agent_timeout,
     load_key_ledger_pricing,
     load_pstack_skill_prompt,
     main,
+    parse_git_sanitize_stdout,
     parse_node_trace_stdout,
     parse_patch_capture_stdout,
     parse_pure_pi_jsonl,
     parse_reward_text,
+    parse_stall_probe_stdout,
     render_scorecard_markdown,
+    resolve_docker_network_arg,
     resolve_pure_pi_gateway,
     summarize_scorecard,
     validate_agent_timeout,
@@ -170,6 +185,20 @@ class _FakeDockerRunner:
                 ok = bool(self.discovered_repo)
                 return subprocess.CompletedProcess(
                     argv, 0 if ok else 128, stdout="true\n" if ok else "", stderr=""
+                )
+            if "# OLYMPUS_GATEWAY_RELAY" in cmd:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout="OLYMPUS_GATEWAY_RELAY_READY\n", stderr=""
+                )
+            if "# OLYMPUS_GIT_SANITIZE" in cmd:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=(
+                        'OLYMPUS_GIT_SANITIZED={"head":"deadbeef","commit_count":1,'
+                        '"ref_count":0,"remote_count":0}\n'
+                    ),
+                    stderr="",
                 )
             if "rev-parse --verify HEAD" in cmd:
                 return subprocess.CompletedProcess(argv, 0, stdout="deadbeef\n", stderr="")
@@ -965,6 +994,7 @@ def test_proxy_forwarding_uv_python_mount_and_opencode_driver_wiring(
         EvalRunOptions(
             output_dir=tmp_path / "out",
             source_root=source_root,
+            network="host",
             uv_python_dir=uv_py_dir,
             uv_bin=fake_uv,
             opencode_bin=fake_opencode,
@@ -1372,7 +1402,12 @@ def test_codex_r1_pi_hardening_boundaries_probe_proxy_and_auto_fallback(
     arm = WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix")
 
     ev_proxy_a = DockerWorkflowEvaluator(
-        EvalRunOptions(output_dir=tmp_path / "o1", source_root=src_root, forward_host_proxy=True)
+        EvalRunOptions(
+            output_dir=tmp_path / "o1",
+            source_root=src_root,
+            network="host",
+            forward_host_proxy=True,
+        )
     )
     resolved_proxy = ev_proxy_a._resolved_proxy_envs()
     assert resolved_proxy["NO_PROXY"] == "corp.internal,127.0.0.1,localhost"
@@ -1384,7 +1419,12 @@ def test_codex_r1_pi_hardening_boundaries_probe_proxy_and_auto_fallback(
     assert fp_a != fp_b
 
     ev_no_proxy = DockerWorkflowEvaluator(
-        EvalRunOptions(output_dir=tmp_path / "o2", source_root=src_root, forward_host_proxy=False)
+        EvalRunOptions(
+            output_dir=tmp_path / "o2",
+            source_root=src_root,
+            network="host",
+            forward_host_proxy=False,
+        )
     )
     assert ev_no_proxy._trial_fingerprint(task, arm, source_digest="s1", image="img:1") != fp_b
     # Explicit NO_PROXY in extra_envs still gets both cases + loopback entries.
@@ -1392,6 +1432,7 @@ def test_codex_r1_pi_hardening_boundaries_probe_proxy_and_auto_fallback(
         EvalRunOptions(
             output_dir=tmp_path / "o-np",
             source_root=src_root,
+            network="host",
             forward_host_proxy=True,
             extra_envs={"NO_PROXY": "custom.local"},
         )
@@ -2334,6 +2375,15 @@ def test_pure_pi_end_to_end_matrix_timeout_fingerprint_and_scorecard(tmp_path: P
                 return subprocess.CompletedProcess(argv, 0, "true\n", "")
             if "OLYMPUS_REPO=" in cmd:
                 return subprocess.CompletedProcess(argv, 0, "OLYMPUS_REPO=/workspace/repo\n", "")
+            if "# OLYMPUS_GATEWAY_RELAY" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "OLYMPUS_GATEWAY_RELAY_READY\n", "")
+            if "# OLYMPUS_GIT_SANITIZE" in cmd:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    'OLYMPUS_GIT_SANITIZED={"head":"deadbeef1234","commit_count":1,"ref_count":0,"remote_count":0}\n',
+                    "",
+                )
             if "rev-parse --verify HEAD^{commit}" in cmd:
                 return subprocess.CompletedProcess(argv, 0, "deadbeef1234\n", "")
             if "# OLYMPUS_PURE_PI_RUN" in cmd:
@@ -2623,6 +2673,15 @@ def test_pi_pstack_skill_arm_injection_pricing_and_head_to_head_scorecard(tmp_pa
                 return subprocess.CompletedProcess(argv, 0, "true\n", "")
             if "OLYMPUS_REPO=" in cmd_str:
                 return subprocess.CompletedProcess(argv, 0, "OLYMPUS_REPO=/workspace/repo\n", "")
+            if "# OLYMPUS_GATEWAY_RELAY" in cmd_str:
+                return subprocess.CompletedProcess(argv, 0, "OLYMPUS_GATEWAY_RELAY_READY\n", "")
+            if "# OLYMPUS_GIT_SANITIZE" in cmd_str:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    'OLYMPUS_GIT_SANITIZED={"head":"deadbeef","commit_count":1,"ref_count":0,"remote_count":0}\n',
+                    "",
+                )
             if "rev-parse --verify HEAD^{commit}" in cmd_str:
                 return subprocess.CompletedProcess(argv, 0, "deadbeef\n", "")
             if "# OLYMPUS_PURE_PI_RUN" in cmd_str:
@@ -3001,6 +3060,15 @@ def test_unlimited_agent_timeout_passes_none_to_subprocess_for_olympus_and_bare_
                 return subprocess.CompletedProcess(argv, 0, "true\n", "")
             if "OLYMPUS_REPO=" in cmd:
                 return subprocess.CompletedProcess(argv, 0, "OLYMPUS_REPO=/workspace/repo\n", "")
+            if "# OLYMPUS_GATEWAY_RELAY" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "OLYMPUS_GATEWAY_RELAY_READY\n", "")
+            if "# OLYMPUS_GIT_SANITIZE" in cmd:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    'OLYMPUS_GIT_SANITIZED={"head":"deadbeef","commit_count":1,"ref_count":0,"remote_count":0}\n',
+                    "",
+                )
             if "rev-parse" in cmd:
                 return subprocess.CompletedProcess(argv, 0, "deadbeef\n", "")
             if "session start" in cmd:
@@ -3258,3 +3326,1068 @@ def test_unlimited_agent_timeout_passes_none_to_subprocess_for_olympus_and_bare_
     unhydrated_sc = summarize_scorecard([legacy_unhydrated, fresh_unlim])
     assert unhydrated_sc["agent_timeout_sec"] is None
     assert unhydrated_sc["agent_timeout"] == "mixed (unlimited (0), unknown)"
+
+
+def test_real_git_anti_leakage_sanitization_strips_future_history_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo with space"
+    repo.mkdir()
+
+    def _git(*args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return proc.stdout.strip()
+
+    _git("init")
+    _git("config", "user.name", "Eval")
+    _git("config", "user.email", "eval@example.com")
+    _git("remote", "add", "origin", "https://github.com/example/secret-repo.git")
+
+    (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git("add", "app.py")
+    _git("commit", "-m", "past commit before base")
+    past_sha = _git("rev-parse", "HEAD")
+
+    (repo / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    _git("add", "app.py")
+    _git("commit", "-m", "base commit for benchmark")
+    base_sha = _git("rev-parse", "HEAD")
+
+    # Add future gold commit, branch, tag, and dangling object.
+    (repo / "app.py").write_text("VALUE = 42  # GOLD_FIX_SECRET\n", encoding="utf-8")
+    _git("add", "app.py")
+    _git("commit", "-m", "gold fix commit leaking solution")
+    gold_sha = _git("rev-parse", "HEAD")
+    _git("branch", "future-devel", gold_sha)
+    _git("tag", "v9.9.9-gold", gold_sha)
+    _git("checkout", "--detach", base_sha)
+
+    # Confirm future gold commit is readable before sanitization.
+    assert "gold fix commit" in _git("log", "--all", "--oneline")
+    assert _git("cat-file", "-t", gold_sha) == "commit"
+    assert (repo / ".git" / "logs").exists()
+
+    cmd = build_git_sanitize_command(base_sha)
+    res = subprocess.run(
+        ["/bin/sh", "-c", cmd],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
+    parsed = parse_git_sanitize_stdout(res.stdout, expected_base_sha=base_sha)
+    assert parsed == {
+        "head": base_sha,
+        "commit_count": 1,
+        "ref_count": 0,
+        "remote_count": 0,
+    }
+
+    assert _git("rev-parse", "HEAD") == base_sha
+    assert _git("rev-list", "--all", "--count") == "1"
+    assert _git("for-each-ref") == ""
+    assert _git("remote") == ""
+    assert _git("status", "--porcelain") == ""
+    assert not (repo / ".git" / "logs").exists()
+    assert "gold fix" not in _git("log", "--all", "--oneline")
+    assert (repo / "app.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+
+    # Both future gold commit and earlier history objects must be physically gone.
+    for purged_sha in (gold_sha, past_sha):
+        probe = subprocess.run(
+            ["git", "cat-file", "-t", purged_sha],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        )
+        assert probe.returncode != 0
+
+    # Idempotency: running sanitization a second time on the already-shallow repo succeeds.
+    res2 = subprocess.run(
+        ["/bin/sh", "-c", cmd],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res2.returncode == 0, f"stderr={res2.stderr}\nstdout={res2.stdout}"
+    assert parse_git_sanitize_stdout(res2.stdout, expected_base_sha=base_sha)["head"] == base_sha
+
+    # Fail-closed validation checks.
+    bad_cmd = build_git_sanitize_command("0" * 40)
+    bad_res = subprocess.run(
+        ["/bin/sh", "-c", bad_cmd],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert bad_res.returncode != 0
+    with pytest.raises(RuntimeError, match="no verification marker"):
+        parse_git_sanitize_stdout("nothing here\n", expected_base_sha=base_sha)
+    with pytest.raises(RuntimeError, match="anti-leakage gate rejected state"):
+        parse_git_sanitize_stdout(
+            f'OLYMPUS_GIT_SANITIZED={{"head":"{base_sha}","commit_count":2,"ref_count":0,"remote_count":0}}\n',
+            expected_base_sha=base_sha,
+        )
+
+
+def test_network_isolation_gateway_discovery_uds_relay_and_proxy_blocking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert DEFAULT_NETWORK_MODE == "isolated"
+    assert resolve_docker_network_arg("isolated") == "none"
+    assert resolve_docker_network_arg("none") == "none"
+    assert resolve_docker_network_arg("host") == "host"
+    assert resolve_docker_network_arg("custom-net") == "custom-net"
+
+    providers_file = tmp_path / "providers.json"
+    providers_file.write_text(
+        json.dumps(
+            {
+                "default_provider": "local-gw",
+                "providers": [
+                    {
+                        "name": "local-gw",
+                        "dialect": "openai_compatible",
+                        "endpoints": [
+                            {"base_url": "http://127.0.0.1:8788/p/demo/v1", "api_key": "k-demo"}
+                        ],
+                        "models": ["demo-model-v1"],
+                    },
+                    {
+                        "name": "remote-gw",
+                        "dialect": "openai_compatible",
+                        "endpoints": [
+                            {"base_url": "https://api.openai.com/v1", "api_key": "k-remote"}
+                        ],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    targets, remotes = discover_local_gateway_targets(
+        providers_file=providers_file,
+        arm_base_url="http://localhost:8789/v1",
+        pure_pi_models_json=json.dumps(
+            {"providers": {"olympus-gateway": {"baseUrl": "http://[::1]:8788/v1"}}}
+        ),
+        container_envs={"OPENAI_BASE_URL": "http://127.0.0.1:8790/v1"},
+        explicit_ports=(8791,),
+    )
+    assert targets == (
+        LocalGatewayTarget("127.0.0.1", 8788),
+        LocalGatewayTarget("127.0.0.1", 8790),
+        LocalGatewayTarget("::1", 8788),
+        LocalGatewayTarget("localhost", 8789),
+        LocalGatewayTarget("localhost", 8791),
+    )
+    assert remotes == ("https://api.openai.com:443",)
+
+    # Real host TCP <-> UDS relay end-to-end verification.
+    async def _exercise_uds_relay() -> None:
+        async def _echo(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            data = await r.read(1024)
+            w.write(b"GW:" + data)
+            await w.drain()
+            w.close()
+            await w.wait_closed()
+
+        srv = await asyncio.start_server(_echo, "127.0.0.1", 0)
+        port = int(srv.sockets[0].getsockname()[1])
+        sock_dir_path: Path | None = None
+        try:
+            async with LocalGatewayRelay([LocalGatewayTarget("127.0.0.1", port)]) as relay:
+                sock_dir_path = relay.socket_dir
+                sock_path = relay.socket_path_for(port)
+                assert sock_path.exists()
+                r, w = await asyncio.open_unix_connection(str(sock_path))
+                w.write(b"ping")
+                await w.drain()
+                if w.can_write_eof():
+                    w.write_eof()
+                reply = await r.read(1024)
+                w.close()
+                await w.wait_closed()
+                assert reply == b"GW:ping"
+            assert sock_dir_path is not None and not sock_dir_path.exists()
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    asyncio.run(_exercise_uds_relay())
+
+    # Verify isolated trial uses --network none, blocks host proxies, mounts UDS relay,
+    # starts container loopback relay for allowlisted port 8788, and runs git sanitize.
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "t_iso", category="debugging")
+    source_root = _make_source_checkout(tmp_path)
+    captured_envs: list[str] = []
+
+    class _IsoRunner(_FakeDockerRunner):
+        def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if len(argv) > 1 and argv[1] == "run" and "--env-file" in argv:
+                idx = argv.index("--env-file")
+                captured_envs.append(Path(argv[idx + 1]).read_text(encoding="utf-8"))
+            return super().__call__(argv, **kwargs)
+
+    runner = _IsoRunner(
+        envelope_by_workflow={"pstack_bugfix": {"run_id": "r-iso", "status": "completed"}},
+        reward_by_workflow={"pstack_bugfix": "1"},
+    )
+    ev = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-iso",
+            source_root=source_root,
+            providers_file=providers_file,
+            forward_host_proxy=True,
+        ),
+        cli=DockerCli(runner=runner),
+    )
+    res = asyncio.run(
+        ev.run_trial(
+            DockerBenchmarkTask.from_dir(tasks_root / "t_iso"),
+            WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix"),
+        )
+    )
+    assert res.resolved is True
+    run_calls = [c for c in runner.calls if c[1] == "run"]
+    assert len(run_calls) == 1
+    net_idx = run_calls[0].index("--network")
+    assert run_calls[0][net_idx + 1] == "none"
+    assert any(f":{DEFAULT_GATEWAY_RELAY_CONTAINER_DIR}" in arg for arg in run_calls[0])
+    assert "HTTP_PROXY=http://127.0.0.1:7890" not in captured_envs[0]
+    assert "HTTPS_PROXY=http://127.0.0.1:7890" not in captured_envs[0]
+    assert "HTTP_PROXY=\n" in captured_envs[0]
+    assert "NO_PROXY=127.0.0.1,localhost,::1" in captured_envs[0]
+    relay_cmds = [
+        c[-1] for c in runner.calls if c[1] == "exec" and "# OLYMPUS_GATEWAY_RELAY" in c[-1]
+    ]
+    assert len(relay_cmds) == 1
+    assert "8788" in relay_cmds[0]
+    sanitize_cmds = [
+        c[-1] for c in runner.calls if c[1] == "exec" and "# OLYMPUS_GIT_SANITIZE" in c[-1]
+    ]
+    assert len(sanitize_cmds) == 1
+
+    # Fail-closed: if git sanitization fails, trial fails as infra_error before agent runs.
+    class _SanitizeFailRunner(_FakeDockerRunner):
+        def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if len(argv) > 1 and argv[1] == "exec" and "# OLYMPUS_GIT_SANITIZE" in argv[-1]:
+                return subprocess.CompletedProcess(argv, 1, "", "anti-leakage failed")
+            return super().__call__(argv, **kwargs)
+
+    fail_runner = _SanitizeFailRunner(
+        envelope_by_workflow={"pstack_bugfix": {"run_id": "r-bad", "status": "completed"}},
+        reward_by_workflow={"pstack_bugfix": "1"},
+    )
+    ev_fail = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-fail",
+            source_root=source_root,
+            providers_file=providers_file,
+        ),
+        cli=DockerCli(runner=fail_runner),
+    )
+    fail_res = asyncio.run(
+        ev_fail.run_trial(
+            DockerBenchmarkTask.from_dir(tasks_root / "t_iso"),
+            WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix"),
+        )
+    )
+    assert fail_res.status == "infra_error"
+    assert fail_res.failure_category == "infra_error"
+    assert "anti-leakage" in fail_res.failure_excerpt
+    assert not any("session start" in c[-1] for c in fail_runner.calls if c[1] == "exec")
+
+    # Verify container relay command includes both Python and Node fallback paths.
+    relay_script = build_gateway_relay_command([LocalGatewayTarget("127.0.0.1", 8788)])
+    assert "OLYMPUS_GATEWAY_RELAY_READY" in relay_script
+    assert "127.0.0.1" in relay_script
+    assert "RELAY_NODE" in relay_script
+
+
+def test_stall_monitor_state_machine_progress_idle_and_repeated_error_loop() -> None:
+    sig_a, _ = extract_error_signature(
+        "2026-12-05T01:00:01Z RateLimitError: 429 too many requests retry in 1.5s at 0x7f12ab"
+    )
+    sig_b, _ = extract_error_signature(
+        "2026-12-05T01:12:44Z RateLimitError: 429 too many requests retry in 9.8s at 0x7f99cd"
+    )
+    assert sig_a and sig_a == sig_b
+
+    jsonl_sig, jsonl_sample = extract_error_signature(
+        json.dumps(
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "error",
+                    "errorMessage": "HTTP 503 service unavailable",
+                },
+            }
+        )
+    )
+    assert jsonl_sig
+    assert "503" in jsonl_sample
+
+    cfg = StallDetectionConfig(
+        check_interval_sec=600.0,
+        idle_threshold_sec=600.0,
+        repeat_error_threshold=3,
+    )
+    baseline = StallProbeSnapshot(
+        workspace_digest="",
+        workspace_dirty=False,
+        output_bytes=0,
+        db_event_count=0,
+    )
+
+    # 1. Slow continuous progress (workspace edits, output growth, db progress) never stalls.
+    mon_ok = StallMonitor(cfg, start_time=0.0, baseline=baseline)
+    assert not mon_ok.observe(
+        StallProbeSnapshot("h1", True, 0, 0), now=500.0
+    ).stalled
+    assert not mon_ok.observe(
+        StallProbeSnapshot("h1", True, 1200, 0), now=1000.0
+    ).stalled
+    assert not mon_ok.observe(
+        StallProbeSnapshot("h1", True, 1200, 5), now=1500.0
+    ).stalled
+    assert not mon_ok.observe(
+        StallProbeSnapshot("h2", True, 1200, 5), now=2000.0
+    ).stalled
+
+    # 2. Hang at startup with clean workspace & zero output stalls on first threshold check.
+    mon_idle = StallMonitor(cfg, start_time=0.0, baseline=baseline)
+    dec_idle = mon_idle.observe(
+        StallProbeSnapshot("clean-sha", False, 0, 0), now=600.0
+    )
+    assert dec_idle.stalled is True
+    assert "no_progress_idle" in dec_idle.reason
+
+    # 3. Repeated identical error loop with growing output but unchanged workspace stalls.
+    mon_loop = StallMonitor(
+        StallDetectionConfig(
+            check_interval_sec=60.0,
+            idle_threshold_sec=600.0,
+            repeat_error_threshold=3,
+        ),
+        start_time=0.0,
+        baseline=baseline,
+    )
+    d1 = mon_loop.observe(
+        StallProbeSnapshot("clean-sha", False, 100, 0, sig_a, "RateLimitError: 429"),
+        now=60.0,
+    )
+    d2 = mon_loop.observe(
+        StallProbeSnapshot("clean-sha", False, 200, 0, sig_b, "RateLimitError: 429"),
+        now=120.0,
+    )
+    d3 = mon_loop.observe(
+        StallProbeSnapshot("clean-sha", False, 300, 0, sig_b, "RateLimitError: 429"),
+        now=180.0,
+    )
+    assert d1.stalled is False
+    assert d2.stalled is False
+    assert d3.stalled is True
+    assert "repeated_error_loop" in d3.reason
+    assert d3.repeated_error_count == 3
+
+
+def test_stall_detection_end_to_end_olympus_and_pure_pi_scorecard_and_cli(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "t_progress", category="debugging")
+    _make_task(tasks_root, "t_idle", category="debugging")
+    _make_task(tasks_root, "t_errloop", category="debugging")
+    source_root = _make_source_checkout(tmp_path)
+
+    # Real probe script smoke check on a real git repo.
+    probe_repo = tmp_path / "probe_repo"
+    probe_repo.mkdir()
+    subprocess.run(["git", "init"], cwd=probe_repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.name", "Eval"], cwd=probe_repo, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "e@x.com"], cwd=probe_repo, check=True, capture_output=True
+    )
+    (probe_repo / "a.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "a.txt"], cwd=probe_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=probe_repo, check=True, capture_output=True)
+    probe_cmd = build_stall_probe_command(str(probe_repo))
+    p1 = subprocess.run(
+        ["/bin/sh", "-c", probe_cmd], cwd=probe_repo, capture_output=True, text=True
+    )
+    snap1 = parse_stall_probe_stdout(p1.stdout)
+    assert snap1 is not None and snap1["workspace_dirty"] is False
+    (probe_repo / "a.txt").write_text("v2\n", encoding="utf-8")
+    p2 = subprocess.run(
+        ["/bin/sh", "-c", probe_cmd], cwd=probe_repo, capture_output=True, text=True
+    )
+    snap2 = parse_stall_probe_stdout(p2.stdout)
+    assert snap2 is not None and snap2["workspace_dirty"] is True
+    assert snap2["workspace_digest"] != snap1["workspace_digest"]
+
+    # Case A: Slow progressing Olympus agent with --agent-timeout 0 completes without stalling.
+    release_prog = threading.Event()
+    prog_probes = {"n": 0}
+
+    class _ProgressRunner(_FakeDockerRunner):
+        def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if len(argv) > 1 and argv[1] == "exec":
+                cmd = argv[-1]
+                if "# OLYMPUS_STALL_PROBE" in cmd:
+                    prog_probes["n"] += 1
+                    idx = prog_probes["n"]
+                    if idx >= 2:
+                        release_prog.set()
+                    payload = {
+                        "workspace_digest": f"ws-step-{idx}",
+                        "workspace_dirty": True,
+                        "events_bytes": 0,
+                        "events_tail": "",
+                        "db_event_count": idx,
+                        "db_error_tail": "",
+                    }
+                    return subprocess.CompletedProcess(
+                        argv, 0, f"OLYMPUS_STALL_PROBE={json.dumps(payload)}\n", ""
+                    )
+                if " session start " in cmd:
+                    self._active_workflow = "pstack_bugfix"
+                    release_prog.wait(timeout=5.0)
+                    return subprocess.CompletedProcess(
+                        argv, 0, json.dumps({"run_id": "r-prog", "status": "completed"}), ""
+                    )
+            return super().__call__(argv, **kwargs)
+
+    ev_prog = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-prog",
+            source_root=source_root,
+            agent_timeout_override_sec=0.0,
+            stall_check_interval_sec=0.03,
+            stall_idle_threshold_sec=0.08,
+        ),
+        cli=DockerCli(
+            runner=_ProgressRunner(
+                envelope_by_workflow={}, reward_by_workflow={"pstack_bugfix": "1"}
+            )
+        ),
+    )
+    res_prog = asyncio.run(
+        ev_prog.run_trial(
+            DockerBenchmarkTask.from_dir(tasks_root / "t_progress"),
+            WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix"),
+        )
+    )
+    assert res_prog.resolved is True
+    assert res_prog.status == "completed"
+    assert res_prog.stall_reason == ""
+    assert prog_probes["n"] >= 2
+
+    # Case B: Silent idle Olympus agent triggers stall, terminates PGID, and skips verifier.
+    release_idle = threading.Event()
+    idle_runner_state = {"terminated": False}
+
+    class _IdleStallRunner(_FakeDockerRunner):
+        def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if len(argv) > 1 and argv[1] == "exec":
+                cmd = argv[-1]
+                if "# OLYMPUS_STALL_PROBE" in cmd:
+                    payload = {
+                        "workspace_digest": "clean-ws",
+                        "workspace_dirty": False,
+                        "events_bytes": 0,
+                        "events_tail": "",
+                        "db_event_count": 0,
+                        "db_error_tail": "",
+                    }
+                    return subprocess.CompletedProcess(
+                        argv, 0, f"OLYMPUS_STALL_PROBE={json.dumps(payload)}\n", ""
+                    )
+                if "TERMINATED_NO_PGID" in cmd:
+                    idle_runner_state["terminated"] = True
+                    release_idle.set()
+                    return subprocess.CompletedProcess(argv, 0, "TERMINATED\n", "")
+                if " session start " in cmd:
+                    release_idle.wait(timeout=5.0)
+                    return subprocess.CompletedProcess(argv, 143, "", "terminated")
+            return super().__call__(argv, **kwargs)
+
+    idle_runner = _IdleStallRunner(
+        envelope_by_workflow={}, reward_by_workflow={"pstack_bugfix": "1"}
+    )
+    ev_idle = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-idle",
+            source_root=source_root,
+            agent_timeout_override_sec=0.0,
+            stall_check_interval_sec=0.02,
+            stall_idle_threshold_sec=0.04,
+        ),
+        cli=DockerCli(runner=idle_runner),
+    )
+    res_idle = asyncio.run(
+        ev_idle.run_trial(
+            DockerBenchmarkTask.from_dir(tasks_root / "t_idle"),
+            WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix"),
+        )
+    )
+    assert idle_runner_state["terminated"] is True
+    assert res_idle.resolved is False
+    assert res_idle.status == "stalled"
+    assert res_idle.failure_category == "stalled"
+    assert "no_progress_idle" in res_idle.stall_reason
+    assert "agent stalled:" in res_idle.failure_excerpt
+    assert not any("bash /tests/test.sh" in c[-1] for c in idle_runner.calls if c[1] == "exec")
+
+    # Case C: Repeating error loop in pure_pi triggers repeated_error_loop stall.
+    release_pi = threading.Event()
+    pi_probe_count = {"n": 0}
+    pi_bin_dir = tmp_path / "pi-bin"
+    node_bin_dir = tmp_path / "node-bin"
+    pi_bin_dir.mkdir()
+    node_bin_dir.mkdir()
+    (pi_bin_dir / "pi").write_text("#!/bin/sh\n", encoding="utf-8")
+    (node_bin_dir / "node").write_text("#!/bin/sh\n", encoding="utf-8")
+    host_pi_layout = HostPiLayout(
+        pi_bin_dir=pi_bin_dir,
+        pi_exec_name="pi",
+        node_bin_dir=node_bin_dir,
+    )
+
+    class _PurePiErrLoopRunner(_FakeDockerRunner):
+        def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if len(argv) > 1 and argv[1] == "exec":
+                cmd = argv[-1]
+                if "# OLYMPUS_STALL_PROBE" in cmd:
+                    pi_probe_count["n"] += 1
+                    err_line = json.dumps(
+                        {
+                            "type": "message_end",
+                            "message": {
+                                "role": "assistant",
+                                "stopReason": "error",
+                                "errorMessage": (
+                                    "429 Too Many Requests at "
+                                    f"12:00:0{pi_probe_count['n']}"
+                                ),
+                            },
+                        }
+                    )
+                    payload = {
+                        "workspace_digest": "same-ws",
+                        "workspace_dirty": False,
+                        "events_bytes": pi_probe_count["n"] * 250,
+                        "events_tail": err_line + "\n",
+                        "db_event_count": 0,
+                        "db_error_tail": "",
+                    }
+                    return subprocess.CompletedProcess(
+                        argv, 0, f"OLYMPUS_STALL_PROBE={json.dumps(payload)}\n", ""
+                    )
+                if "TERMINATED_NO_PGID" in cmd:
+                    release_pi.set()
+                    return subprocess.CompletedProcess(argv, 0, "TERMINATED\n", "")
+                if "# OLYMPUS_PURE_PI_RUN" in cmd:
+                    release_pi.wait(timeout=5.0)
+                    return subprocess.CompletedProcess(argv, 143, "", "")
+                if "# OLYMPUS_PURE_PI_EVENTS" in cmd:
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+            return super().__call__(argv, **kwargs)
+
+    ev_pi = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-pi-stall",
+            source_root=source_root,
+            host_pi_layout=host_pi_layout,
+            agent_timeout_override_sec=0.0,
+            stall_check_interval_sec=0.02,
+            stall_idle_threshold_sec=10.0,
+            stall_repeat_error_threshold=3,
+        ),
+        cli=DockerCli(
+            runner=_PurePiErrLoopRunner(envelope_by_workflow={}, reward_by_workflow={})
+        ),
+    )
+    res_pi = asyncio.run(
+        ev_pi.run_trial(
+            DockerBenchmarkTask.from_dir(tasks_root / "t_errloop"),
+            WorkflowArmSpec.parse("pure_pi"),
+        )
+    )
+    assert res_pi.resolved is False
+    assert res_pi.status == "stalled"
+    assert res_pi.failure_category == "stalled"
+    assert "repeated_error_loop" in res_pi.stall_reason
+    assert classify_failure(
+        resolved=False, status="stalled", patch_lines=0, timed_out=False, infra_error=False
+    ) == "stalled"
+
+    # TrialResult round-trip + scorecard JSON/Markdown distinguish stalled vs completed/timeout.
+    rt = TrialResult.from_dict(res_idle.to_dict())
+    assert rt.status == "stalled"
+    assert rt.stall_reason == res_idle.stall_reason
+
+    sc = summarize_scorecard([res_prog, res_idle, res_pi])
+    assert sc["arm_summaries"]["pstack_bugfix"]["stalled"] == 1
+    assert sc["arm_summaries"]["pstack_bugfix"]["failure_breakdown"]["stalled"] == 1
+    assert sc["arm_summaries"]["pure_pi"]["stalled"] == 1
+    stalled_traces = [t for t in sc["failure_traces"] if t["status"] == "stalled"]
+    assert len(stalled_traces) == 2
+    assert all(t["stall_reason"] for t in stalled_traces)
+    md = render_scorecard_markdown(sc)
+    assert "FAIL(stalled)" in md
+    assert "stalled:1" in md
+
+    # CLI flags & validation.
+    parser = build_arg_parser()
+    ns = parser.parse_args(
+        [
+            "--tasks-root",
+            str(tasks_root),
+            "--output-dir",
+            str(tmp_path / "cli-out"),
+            "--gateway-port",
+            "8788",
+            "--stall-check-interval",
+            "120",
+            "--stall-idle-threshold",
+            "600",
+            "--stall-repeat-error-threshold",
+            "4",
+        ]
+    )
+    assert ns.network == "isolated"
+    assert ns.gateway_port == [8788]
+    assert ns.no_strip_git_history is False
+    assert ns.stall_check_interval == 120.0
+    assert ns.stall_idle_threshold == 600.0
+    assert ns.stall_repeat_error_threshold == 4
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            [
+                "--tasks-root",
+                str(tasks_root),
+                "--output-dir",
+                str(tmp_path),
+                "--stall-idle-threshold",
+                "0",
+            ]
+        )
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            [
+                "--tasks-root",
+                str(tasks_root),
+                "--output-dir",
+                str(tmp_path),
+                "--gateway-port",
+                "70000",
+            ]
+        )
+
+
+def test_codex_r1_p1_regressions_detached_kill_workspace_db_pi_recovery_and_ipv6_relay(
+    tmp_path: Path,
+) -> None:
+    import os
+    import socket
+    import sqlite3
+    import sys
+    import time
+
+    # P1-1: build_terminate_pgid_command kills start_new_session=True detached children
+    # while leaving an excluded PID (e.g. gateway relay) untouched.
+    pgid_file = tmp_path / "agent.pgid"
+    child_pid_file = tmp_path / "detached_child.pid"
+    relay_pid_file = tmp_path / "relay.pid"
+    run_token = "olympus-test-token-p1-1"
+
+    protected_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    relay_pid_file.write_text(f"{protected_proc.pid}\n", encoding="utf-8")
+    launcher_script = (
+        "import os, subprocess, sys, time\n"
+        f"open({str(pgid_file)!r}, 'w').write(str(os.getpid()) + '\\n')\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "start_new_session=True)\n"
+        f"open({str(child_pid_file)!r}, 'w').write(str(child.pid) + '\\n')\n"
+        "time.sleep(60)\n"
+    )
+    agent_env = {**os.environ, "OLYMPUS_AGENT_RUN_TOKEN": run_token}
+    agent_proc = subprocess.Popen(
+        [sys.executable, "-c", launcher_script],
+        env=agent_env,
+        start_new_session=True,
+    )
+    detached_pid = 0
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not child_pid_file.is_file():
+            time.sleep(0.05)
+        assert child_pid_file.is_file()
+        detached_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        assert os.getpgid(detached_pid) != os.getpgid(agent_proc.pid)
+
+        term_cmd = build_terminate_pgid_command(
+            str(pgid_file),
+            run_token=run_token,
+            exclude_pid_file=str(relay_pid_file),
+        )
+        term_res = subprocess.run(
+            ["/bin/sh", "-c", term_cmd],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert term_res.returncode == 0
+        assert "TERMINATED" in term_res.stdout
+        agent_proc.wait(timeout=5)
+        with pytest.raises(ProcessLookupError):
+            os.kill(detached_pid, 0)
+        assert protected_proc.poll() is None
+    finally:
+        for proc in (agent_proc, protected_proc):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        if detached_pid > 1:
+            from contextlib import suppress
+
+            with suppress(ProcessLookupError):
+                os.kill(detached_pid, 9)
+
+    # P1-2: Stall probe tracks untracked subdirectory edits AND clean commits (HEAD changes).
+    repo = tmp_path / "ws_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.name", "Eval"], cwd=repo, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "e@x.com"], cwd=repo, check=True, capture_output=True
+    )
+    (repo / "base.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "base.py"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    sub = repo / "new_pkg"
+    sub.mkdir()
+    (sub / "mod.py").write_text("v = 1\n", encoding="utf-8")
+    s_dir1 = parse_stall_probe_stdout(
+        subprocess.run(
+            ["/bin/sh", "-c", build_stall_probe_command(str(repo))],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    (sub / "mod.py").write_text("v = 2\n", encoding="utf-8")
+    s_dir2 = parse_stall_probe_stdout(
+        subprocess.run(
+            ["/bin/sh", "-c", build_stall_probe_command(str(repo))],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert s_dir1 is not None and s_dir2 is not None
+    assert s_dir1["workspace_digest"] != s_dir2["workspace_digest"]
+
+    # Non-ASCII untracked filename inside subdirectory must not be broken by git path quoting.
+    unicode_file = sub / "船名.py"
+    unicode_file.write_text("name = 'v1'\n", encoding="utf-8")
+    s_u1 = parse_stall_probe_stdout(
+        subprocess.run(
+            ["/bin/sh", "-c", build_stall_probe_command(str(repo))],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    unicode_file.write_text("name = 'v2-longer-content'\n", encoding="utf-8")
+    s_u2 = parse_stall_probe_stdout(
+        subprocess.run(
+            ["/bin/sh", "-c", build_stall_probe_command(str(repo))],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert s_u1 is not None and s_u2 is not None
+    assert s_u1["workspace_digest"] != s_u2["workspace_digest"]
+
+    # Committing restores clean tree, yet head_sha & workspace_digest advance.
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "agent commit"], cwd=repo, check=True, capture_output=True
+    )
+    s_clean_commit = parse_stall_probe_stdout(
+        subprocess.run(
+            ["/bin/sh", "-c", build_stall_probe_command(str(repo))],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert s_clean_commit is not None
+    assert s_clean_commit["workspace_dirty"] is False
+    assert s_clean_commit["head_sha"] != base_sha
+    mon_commit = StallMonitor(
+        StallDetectionConfig(check_interval_sec=600.0, idle_threshold_sec=600.0),
+        start_time=0.0,
+        baseline=StallProbeSnapshot(
+            workspace_digest="",
+            workspace_dirty=False,
+            output_bytes=0,
+            db_event_count=0,
+            head_sha=base_sha,
+        ),
+    )
+    dec_commit = mon_commit.observe(
+        StallProbeSnapshot(
+            workspace_digest=s_clean_commit["workspace_digest"],
+            workspace_dirty=False,
+            output_bytes=0,
+            db_event_count=0,
+            head_sha=s_clean_commit["head_sha"],
+        ),
+        now=600.0,
+    )
+    assert dec_commit.stalled is False
+
+    # P1-3: Olympus DB probe uses real events schema (PRIMARY KEY (run_id, event_seq), no id col)
+    # and reads only newly inserted rows after db_offset.
+    db_file = tmp_path / "olympus.db"
+    conn = sqlite3.connect(db_file)
+    conn.execute(
+        "CREATE TABLE events ("
+        "run_id TEXT NOT NULL, event_seq INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE, "
+        "stage TEXT NOT NULL, event_type TEXT NOT NULL, actor TEXT NOT NULL, "
+        "payload_json TEXT NOT NULL, state_revision INTEGER NOT NULL, created_at TEXT NOT NULL, "
+        "PRIMARY KEY (run_id, event_seq))"
+    )
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "r1",
+            1,
+            "e1",
+            "orchestrate",
+            "node.failed",
+            "worker",
+            '{"error":"RateLimitError: 429"}',
+            1,
+            "2026-12-05T00:00:00Z",
+        ),
+    )
+    conn.commit()
+    db_p1 = parse_stall_probe_stdout(
+        subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                build_stall_probe_command(str(repo), db_path=str(db_file), db_offset=0),
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert db_p1 is not None
+    assert db_p1["db_event_count"] == 1
+    assert db_p1["db_cursor"] == 1
+    assert "RateLimitError: 429" in db_p1["db_error_tail"]
+
+    conn.execute(
+        "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "r1",
+            2,
+            "e2",
+            "orchestrate",
+            "node.completed",
+            "worker",
+            '{"status":"ok"}',
+            2,
+            "2026-12-05T00:05:00Z",
+        ),
+    )
+    conn.commit()
+    conn.close()
+    db_p2 = parse_stall_probe_stdout(
+        subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                build_stall_probe_command(
+                    str(repo), db_path=str(db_file), db_offset=db_p1["db_cursor"]
+                ),
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert db_p2 is not None
+    assert db_p2["db_event_count"] == 2
+    assert db_p2["db_cursor"] == 2
+    assert "RateLimitError" not in db_p2["db_error_tail"]
+    assert "node.completed" in db_p2["db_error_tail"]
+
+    # P1-4: Pi recovery after prior error reads strictly delta bytes and refreshes idle timer.
+    events_file = tmp_path / "pi-events.jsonl"
+    err_evt = json.dumps(
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "HTTP 429 transient",
+            },
+        }
+    )
+    events_file.write_text(err_evt + "\n", encoding="utf-8")
+    ev_p1 = parse_stall_probe_stdout(
+        subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                build_stall_probe_command(
+                    str(repo), events_path=str(events_file), events_offset=0
+                ),
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert ev_p1 is not None
+    sig1, sample1 = extract_error_signature(ev_p1["events_tail"])
+    assert sig1
+
+    ok_evt = json.dumps(
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "stop",
+                "content": [{"type": "text", "text": "Recovered and running tests."}],
+            },
+        }
+    )
+    with events_file.open("a", encoding="utf-8") as fh:
+        fh.write(ok_evt + "\n")
+    ev_p2 = parse_stall_probe_stdout(
+        subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                build_stall_probe_command(
+                    str(repo),
+                    events_path=str(events_file),
+                    events_offset=ev_p1["events_bytes"],
+                ),
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert ev_p2 is not None
+    sig2, sample2 = extract_error_signature(ev_p2["events_tail"])
+    assert sig2 == ""
+
+    mon_pi = StallMonitor(
+        StallDetectionConfig(check_interval_sec=600.0, idle_threshold_sec=600.0),
+        start_time=0.0,
+        baseline=StallProbeSnapshot("", False, 0, 0, head_sha=s_clean_commit["head_sha"]),
+    )
+    d_err = mon_pi.observe(
+        StallProbeSnapshot(
+            ev_p1["workspace_digest"],
+            False,
+            ev_p1["events_bytes"],
+            0,
+            sig1,
+            sample1,
+            head_sha=ev_p1["head_sha"],
+        ),
+        now=600.0,
+    )
+    d_rec = mon_pi.observe(
+        StallProbeSnapshot(
+            ev_p2["workspace_digest"],
+            False,
+            ev_p2["events_bytes"],
+            0,
+            sig2,
+            sample2,
+            head_sha=ev_p2["head_sha"],
+        ),
+        now=1200.0,
+    )
+    assert d_err.stalled is False
+    assert d_rec.stalled is False
+    assert d_rec.idle_sec == 0.0
+
+    # P1-5: IPv6-only loopback gateway (::1) is relayed over UDS without rewriting to 127.0.0.1.
+    ipv6_supported = socket.has_ipv6
+    if ipv6_supported:
+        async def _exercise_ipv6_relay() -> None:
+            async def _echo6(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+                data = await r.read(1024)
+                w.write(b"GW6:" + data)
+                await w.drain()
+                w.close()
+                await w.wait_closed()
+
+            try:
+                srv6 = await asyncio.start_server(_echo6, "::1", 0)
+            except OSError:
+                return
+            port6 = int(srv6.sockets[0].getsockname()[1])
+            try:
+                async with LocalGatewayRelay([LocalGatewayTarget("::1", port6)]) as relay:
+                    r, w = await asyncio.open_unix_connection(str(relay.socket_path_for(port6)))
+                    w.write(b"ping6")
+                    await w.drain()
+                    if w.can_write_eof():
+                        w.write_eof()
+                    reply = await r.read(1024)
+                    w.close()
+                    await w.wait_closed()
+                    assert reply == b"GW6:ping6"
+            finally:
+                srv6.close()
+                await srv6.wait_closed()
+
+        asyncio.run(_exercise_ipv6_relay())

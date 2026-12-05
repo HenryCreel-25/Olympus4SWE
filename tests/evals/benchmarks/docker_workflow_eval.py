@@ -33,7 +33,7 @@ import time
 import tomllib
 import uuid
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -85,6 +85,12 @@ DEFAULT_PI_WRAPPER_CONTAINER_PATH = "/tmp/olympus-pi/bin/pi"
 DEFAULT_PI_PACKAGE = "@mariozechner/pi-coding-agent"
 DEFAULT_AGENT_PGID_FILE = "/tmp/olympus-agent.pgid"
 DEFAULT_REWARD_PATH = "/logs/verifier/reward.txt"
+DEFAULT_NETWORK_MODE = "isolated"
+DEFAULT_GATEWAY_RELAY_CONTAINER_DIR = "/run/olympus-gateway"
+DEFAULT_GATEWAY_RELAY_PID_FILE = "/tmp/olympus-gateway-relay.pid"
+DEFAULT_STALL_CHECK_INTERVAL_SEC = 600.0
+DEFAULT_STALL_IDLE_THRESHOLD_SEC = 600.0
+DEFAULT_STALL_REPEAT_ERROR_THRESHOLD = 3
 PURE_PI_WORKFLOW = "pure_pi"
 PI_PSTACK_SKILL_WORKFLOW = "pi_pstack_skill"
 BARE_PI_WORKFLOWS = frozenset({PURE_PI_WORKFLOW, PI_PSTACK_SKILL_WORKFLOW})
@@ -108,6 +114,29 @@ _PI_PROVISION_MARKER = "# OLYMPUS_PI_PROVISION"
 _PATCH_CAPTURE_MARKER = "# OLYMPUS_PATCH_CAPTURE"
 _PURE_PI_RUN_MARKER = "# OLYMPUS_PURE_PI_RUN"
 _PURE_PI_EVENTS_MARKER = "# OLYMPUS_PURE_PI_EVENTS"
+_GIT_SANITIZE_MARKER = "# OLYMPUS_GIT_SANITIZE"
+_GATEWAY_RELAY_MARKER = "# OLYMPUS_GATEWAY_RELAY"
+_STALL_PROBE_MARKER = "# OLYMPUS_STALL_PROBE"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_GATEWAY_ENV_URL_KEYS: tuple[str, ...] = (
+    "OPENAI_BASE_URL",
+    "ANTHROPIC_BASE_URL",
+    "OLYMPUS_BASE_URL",
+    "OLYMPUS_OPENAI_BASE_URL",
+    "OLYMPUS_ANTHROPIC_BASE_URL",
+    "GEMINI_BASE_URL",
+    "GOOGLE_GEMINI_BASE_URL",
+    "OPENROUTER_BASE_URL",
+    "DEEPSEEK_BASE_URL",
+)
+_PROXY_ENV_KEYS: tuple[str, ...] = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
 _PURE_PI_RUNNER_VERSION = "1"
 _NONEXISTENT_PROJECT_PROVIDERS_PATH = Path("/nonexistent-olympus-project-providers.json")
 _BARE_PI_ALLOWED_VALUE_FLAGS = frozenset(
@@ -689,6 +718,1105 @@ def _parse_agent_timeout_arg(raw: str) -> float:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def validate_stall_check_interval(
+    value: Any, *, name: str = "stall_check_interval_sec"
+) -> float:
+    """Validate stall check interval in seconds (``0`` disables stall detection)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number >= 0 (0 disables), got {value!r}")
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric < 0:
+        raise ValueError(f"{name} must be a finite number >= 0 (0 disables), got {value!r}")
+    return 0.0 if numeric == 0 else numeric
+
+
+def validate_stall_idle_threshold(
+    value: Any, *, name: str = "stall_idle_threshold_sec"
+) -> float:
+    """Validate the silent/idle threshold in seconds (must be > 0)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number > 0, got {value!r}")
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric <= 0:
+        raise ValueError(f"{name} must be a finite number > 0, got {value!r}")
+    return numeric
+
+
+def validate_stall_repeat_error_threshold(
+    value: Any, *, name: str = "stall_repeat_error_threshold"
+) -> int:
+    """Validate repeated-error check threshold (``0`` disables repeated-error check)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be an integer >= 0 (0 disables), got {value!r}")
+    return value
+
+
+def validate_gateway_port(value: Any, *, name: str = "gateway_port") -> int:
+    """Validate a local TCP gateway port number (1..65535)."""
+    if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= 65535):
+        raise ValueError(f"{name} must be an integer in 1..65535, got {value!r}")
+    return value
+
+
+def _parse_stall_check_interval_arg(raw: str) -> float:
+    try:
+        parsed = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid stall check interval {raw!r}: expected float >= 0"
+        ) from exc
+    try:
+        return validate_stall_check_interval(parsed, name="--stall-check-interval")
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _parse_stall_idle_threshold_arg(raw: str) -> float:
+    try:
+        parsed = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid stall idle threshold {raw!r}: expected float > 0"
+        ) from exc
+    try:
+        return validate_stall_idle_threshold(parsed, name="--stall-idle-threshold")
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _parse_stall_repeat_error_threshold_arg(raw: str) -> int:
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid stall repeat error threshold {raw!r}: expected int >= 0"
+        ) from exc
+    try:
+        return validate_stall_repeat_error_threshold(
+            parsed, name="--stall-repeat-error-threshold"
+        )
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _parse_gateway_port_arg(raw: str) -> int:
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid gateway port {raw!r}: expected int in 1..65535"
+        ) from exc
+    try:
+        return validate_gateway_port(parsed, name="--gateway-port")
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def is_isolated_network(network: str | None) -> bool:
+    """Return True when the trial uses air-gapped ``--network none`` + local gateway relay."""
+    return (network or "").strip().lower() == "isolated"
+
+
+def resolve_docker_network_arg(network: str | None) -> str | None:
+    """Map eval network mode onto the concrete ``docker run --network`` value."""
+    normalized = (network or "").strip()
+    if not normalized:
+        return None
+    if normalized.lower() == "isolated":
+        return "none"
+    return normalized
+
+
+@dataclass(frozen=True, order=True)
+class LocalGatewayTarget:
+    """Allowlisted host loopback TCP endpoint exposed to an isolated container via UDS."""
+
+    host: str
+    port: int
+
+    def __post_init__(self) -> None:
+        normalized_host = self.host.strip().lower()
+        if normalized_host not in _LOOPBACK_HOSTS:
+            raise ValueError(
+                f"LocalGatewayTarget host must be loopback, got {self.host!r}"
+            )
+        object.__setattr__(self, "host", normalized_host)
+        object.__setattr__(self, "port", validate_gateway_port(self.port, name="port"))
+
+
+def _collect_url_strings(value: Any, out: list[str]) -> None:
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if isinstance(item, str) and str(key) in ("base_url", "baseUrl", "url"):
+                cleaned = item.strip()
+                if cleaned:
+                    out.append(cleaned)
+            elif isinstance(item, (Mapping, list, tuple)):
+                _collect_url_strings(item, out)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_url_strings(item, out)
+
+
+def discover_local_gateway_targets(
+    *,
+    providers_file: Path | None = None,
+    arm_base_url: str | None = None,
+    pure_pi_models_json: str | None = None,
+    container_envs: Mapping[str, str] | None = None,
+    explicit_ports: Sequence[int] = (),
+) -> tuple[tuple[LocalGatewayTarget, ...], tuple[str, ...]]:
+    """Discover allowlisted host loopback LLM gateway ports and any remote LLM endpoints."""
+    raw_urls: list[str] = []
+    if providers_file is not None and providers_file.is_file():
+        with suppress(OSError, json.JSONDecodeError):
+            _collect_url_strings(
+                json.loads(providers_file.read_text(encoding="utf-8")), raw_urls
+            )
+    if arm_base_url and arm_base_url.strip():
+        raw_urls.append(arm_base_url.strip())
+    if pure_pi_models_json and pure_pi_models_json.strip():
+        with suppress(json.JSONDecodeError):
+            _collect_url_strings(json.loads(pure_pi_models_json), raw_urls)
+    if container_envs:
+        for key in _GATEWAY_ENV_URL_KEYS:
+            raw_val = (container_envs.get(key) or "").strip()
+            if raw_val:
+                raw_urls.append(raw_val)
+
+    targets: set[LocalGatewayTarget] = set()
+    remote_endpoints: set[str] = set()
+    for port in explicit_ports:
+        targets.add(LocalGatewayTarget("localhost", validate_gateway_port(port)))
+
+    for raw_url in raw_urls:
+        try:
+            parsed = urlsplit(raw_url)
+        except ValueError:
+            continue
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https"):
+            continue
+        hostname = (parsed.hostname or "").strip().lower()
+        if not hostname:
+            continue
+        try:
+            parsed_port: int | None = parsed.port
+        except ValueError:
+            continue
+        resolved_port = (
+            parsed_port if parsed_port is not None else (443 if scheme == "https" else 80)
+        )
+        if hostname in _LOOPBACK_HOSTS:
+            targets.add(LocalGatewayTarget(hostname, resolved_port))
+        else:
+            remote_endpoints.add(f"{scheme}://{hostname}:{resolved_port}")
+
+    return tuple(sorted(targets)), tuple(sorted(remote_endpoints))
+
+
+def _resolve_loopback_candidates(hosts: Sequence[str]) -> tuple[str, ...]:
+    ordered: list[str] = []
+    for host in hosts:
+        norm = host.strip().lower()
+        expanded = ("127.0.0.1", "::1") if norm == "localhost" else (norm,)
+        for cand in expanded:
+            if cand not in ordered:
+                ordered.append(cand)
+    return tuple(ordered)
+
+
+class LocalGatewayRelay:
+    """Host-side Unix domain socket relay forwarding strictly to allowlisted loopback ports."""
+
+    def __init__(self, targets: Sequence[LocalGatewayTarget]) -> None:
+        self.targets: tuple[LocalGatewayTarget, ...] = tuple(sorted(set(targets)))
+        by_port: dict[int, list[str]] = {}
+        for target in self.targets:
+            by_port.setdefault(target.port, []).append(target.host)
+        self._port_hosts: dict[int, tuple[str, ...]] = {
+            port: _resolve_loopback_candidates(hosts) for port, hosts in sorted(by_port.items())
+        }
+        self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._servers: list[asyncio.AbstractServer] = []
+        self._client_tasks: set[asyncio.Task[Any]] = set()
+
+    @property
+    def socket_dir(self) -> Path:
+        if self._temp_dir is None:
+            raise RuntimeError("LocalGatewayRelay has not been started")
+        return Path(self._temp_dir.name)
+
+    def socket_path_for(self, port: int) -> Path:
+        return self.socket_dir / f"gw-{port}.sock"
+
+    @staticmethod
+    async def _pump(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while True:
+                chunk = await reader.read(65536)
+                if not chunk:
+                    break
+                writer.write(chunk)
+                await writer.drain()
+        except (OSError, asyncio.CancelledError):
+            pass
+        finally:
+            if writer.can_write_eof():
+                with suppress(OSError):
+                    writer.write_eof()
+
+    async def _open_upstream(
+        self, hosts: Sequence[str], port: int
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        last_exc: OSError | None = None
+        for host in hosts:
+            try:
+                return await asyncio.open_connection(host, port)
+            except OSError as exc:
+                last_exc = exc
+        raise last_exc or OSError(f"failed to connect to loopback gateway port {port}")
+
+    async def _handle_client(
+        self,
+        hosts: tuple[str, ...],
+        port: int,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        upstream_writer: asyncio.StreamWriter | None = None
+        try:
+            upstream_reader, upstream_writer = await self._open_upstream(hosts, port)
+            await asyncio.gather(
+                self._pump(reader, upstream_writer),
+                self._pump(upstream_reader, writer),
+                return_exceptions=True,
+            )
+        except (OSError, asyncio.CancelledError):
+            pass
+        finally:
+            if upstream_writer is not None:
+                upstream_writer.close()
+                with suppress(OSError, asyncio.CancelledError):
+                    await upstream_writer.wait_closed()
+            writer.close()
+            with suppress(OSError, asyncio.CancelledError):
+                await writer.wait_closed()
+
+    async def start(self) -> Path:
+        if self._temp_dir is not None:
+            return self.socket_dir
+        temp_dir = tempfile.TemporaryDirectory(prefix="olympus-gw-")
+        os.chmod(temp_dir.name, 0o755)
+        self._temp_dir = temp_dir
+        try:
+            for port, hosts in self._port_hosts.items():
+                sock_path = self.socket_path_for(port)
+
+                def _make_handler(
+                    h: tuple[str, ...],
+                    p: int,
+                ) -> Callable[[asyncio.StreamReader, asyncio.StreamWriter], None]:
+                    def _on_connect(
+                        r: asyncio.StreamReader, w: asyncio.StreamWriter
+                    ) -> None:
+                        task = asyncio.create_task(self._handle_client(h, p, r, w))
+                        self._client_tasks.add(task)
+                        task.add_done_callback(self._client_tasks.discard)
+
+                    return _on_connect
+
+                server = await asyncio.start_unix_server(
+                    _make_handler(hosts, port), path=str(sock_path)
+                )
+                os.chmod(sock_path, 0o666)
+                self._servers.append(server)
+        except BaseException:
+            await self.stop()
+            raise
+        return self.socket_dir
+
+    async def stop(self) -> None:
+        servers = list(self._servers)
+        self._servers.clear()
+        for server in servers:
+            server.close()
+        for server in servers:
+            with suppress(OSError, asyncio.CancelledError):
+                await server.wait_closed()
+        tasks = list(self._client_tasks)
+        self._client_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            with suppress(BaseException):
+                await asyncio.gather(*tasks, return_exceptions=True)
+        temp_dir = self._temp_dir
+        self._temp_dir = None
+        if temp_dir is not None:
+            with suppress(OSError):
+                temp_dir.cleanup()
+
+    async def __aenter__(self) -> LocalGatewayRelay:
+        await self.start()
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.stop()
+
+
+def build_gateway_relay_command(
+    targets: Sequence[LocalGatewayTarget],
+    *,
+    socket_dir: str = DEFAULT_GATEWAY_RELAY_CONTAINER_DIR,
+    node_bin_dir: str = DEFAULT_HOST_NODE_BIN_DIR_CONTAINER_PATH,
+    ready_file: str = "/tmp/olympus-gateway-relay.ready",
+    log_file: str = "/tmp/olympus-gateway-relay.log",
+    pid_file: str = DEFAULT_GATEWAY_RELAY_PID_FILE,
+) -> str:
+    """Build an in-container detached loopback TCP->UDS bridge for allowlisted gateway ports."""
+    ports = sorted({target.port for target in targets})
+    ports_csv = ",".join(str(port) for port in ports)
+    q_sock_dir = shlex.quote(socket_dir)
+    q_node_dir = shlex.quote(node_bin_dir)
+    q_ready = shlex.quote(ready_file)
+    q_log = shlex.quote(log_file)
+    q_pid = shlex.quote(pid_file)
+    py_relay = "\n".join(
+        [
+            "import os, socket, sys, threading",
+            "sock_dir, ready_file, ports_csv = sys.argv[1], sys.argv[2], sys.argv[3]",
+            "ports = [int(p) for p in ports_csv.split(',') if p]",
+            "def _pipe(src, dst):",
+            "    try:",
+            "        while True:",
+            "            data = src.recv(65536)",
+            "            if not data:",
+            "                break",
+            "            dst.sendall(data)",
+            "    except OSError:",
+            "        pass",
+            "    finally:",
+            "        try:",
+            "            dst.shutdown(socket.SHUT_WR)",
+            "        except OSError:",
+            "            pass",
+            "        try:",
+            "            src.close()",
+            "        except OSError:",
+            "            pass",
+            "def _accept_loop(srv, uds_path):",
+            "    while True:",
+            "        try:",
+            "            client, _ = srv.accept()",
+            "        except OSError:",
+            "            break",
+            "        try:",
+            "            uds = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+            "            uds.connect(uds_path)",
+            "        except OSError:",
+            "            client.close()",
+            "            continue",
+            "        threading.Thread(target=_pipe, args=(client, uds), daemon=True).start()",
+            "        threading.Thread(target=_pipe, args=(uds, client), daemon=True).start()",
+            "listeners = []",
+            "for port in ports:",
+            "    uds_path = os.path.join(sock_dir, f'gw-{port}.sock')",
+            "    srv4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
+            "    srv4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)",
+            "    srv4.bind(('127.0.0.1', port))",
+            "    srv4.listen(128)",
+            "    listeners.append((srv4, uds_path))",
+            "    try:",
+            "        srv6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)",
+            "        srv6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)",
+            "        if hasattr(socket, 'IPV6_V6ONLY'):",
+            "            srv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)",
+            "        srv6.bind(('::1', port))",
+            "        srv6.listen(128)",
+            "        listeners.append((srv6, uds_path))",
+            "    except OSError:",
+            "        pass",
+            "for srv, uds_path in listeners:",
+            "    threading.Thread(target=_accept_loop, args=(srv, uds_path), daemon=True).start()",
+            "with open(ready_file, 'w', encoding='utf-8') as fh:",
+            "    fh.write('READY\\n')",
+            "threading.Event().wait()",
+        ]
+    )
+    js_relay = "\n".join(
+        [
+            "const fs = require('fs');",
+            "const net = require('net');",
+            "const path = require('path');",
+            "const [sockDir, readyFile, portsCsv] = process.argv.slice(2);",
+            "const ports = portsCsv.split(',').filter(Boolean).map(Number);",
+            "let pending = ports.length;",
+            "for (const port of ports) {",
+            "  const udsPath = path.join(sockDir, `gw-${port}.sock`);",
+            "  const makeSrv = () => net.createServer((client) => {",
+            "    const uds = net.createConnection(udsPath);",
+            "    client.pipe(uds);",
+            "    uds.pipe(client);",
+            "    client.on('error', () => uds.destroy());",
+            "    uds.on('error', () => client.destroy());",
+            "  });",
+            "  const s4 = makeSrv();",
+            "  s4.listen(port, '127.0.0.1', () => {",
+            "    pending -= 1;",
+            "    if (pending === 0) fs.writeFileSync(readyFile, 'READY\\n');",
+            "  });",
+            "  try {",
+            "    const s6 = makeSrv();",
+            "    s6.on('error', () => {});",
+            "    s6.listen(port, '::1');",
+            "  } catch (_) {}",
+            "}",
+        ]
+    )
+    return "\n".join(
+        [
+            _GATEWAY_RELAY_MARKER,
+            "set -eu",
+            f"rm -f {q_ready} {q_log}",
+            "RELAY_PY=''",
+            "for _cand in python3 python /opt/olympus/venv/bin/python "
+            "/tmp/olympus-venv/bin/python; do",
+            '  if command -v "$_cand" >/dev/null 2>&1 || [ -x "$_cand" ]; then',
+            '    RELAY_PY="$_cand"; break',
+            "  fi",
+            "done",
+            "RELAY_NODE=''",
+            'if [ -z "$RELAY_PY" ]; then',
+            f'  for _cand in node {q_node_dir}/node; do',
+            '    if command -v "$_cand" >/dev/null 2>&1 || [ -x "$_cand" ]; then',
+            '      RELAY_NODE="$_cand"; break',
+            "    fi",
+            "  done",
+            "fi",
+            'if [ -n "$RELAY_PY" ]; then',
+            "  cat <<'OLYMPUS_GW_PY_EOF' > /tmp/olympus-gateway-relay.py",
+            py_relay,
+            "OLYMPUS_GW_PY_EOF",
+            '  if command -v setsid >/dev/null 2>&1; then',
+            f'    setsid "$RELAY_PY" /tmp/olympus-gateway-relay.py '
+            f"{q_sock_dir} {q_ready} {shlex.quote(ports_csv)} "
+            f"</dev/null >/dev/null 2>{q_log} &",
+            "  else",
+            f'    nohup "$RELAY_PY" /tmp/olympus-gateway-relay.py '
+            f"{q_sock_dir} {q_ready} {shlex.quote(ports_csv)} "
+            f"</dev/null >/dev/null 2>{q_log} &",
+            "  fi",
+            'elif [ -n "$RELAY_NODE" ]; then',
+            "  cat <<'OLYMPUS_GW_JS_EOF' > /tmp/olympus-gateway-relay.js",
+            js_relay,
+            "OLYMPUS_GW_JS_EOF",
+            '  if command -v setsid >/dev/null 2>&1; then',
+            f'    setsid "$RELAY_NODE" /tmp/olympus-gateway-relay.js '
+            f"{q_sock_dir} {q_ready} {shlex.quote(ports_csv)} "
+            f"</dev/null >/dev/null 2>{q_log} &",
+            "  else",
+            f'    nohup "$RELAY_NODE" /tmp/olympus-gateway-relay.js '
+            f"{q_sock_dir} {q_ready} {shlex.quote(ports_csv)} "
+            f"</dev/null >/dev/null 2>{q_log} &",
+            "  fi",
+            "else",
+            '  echo "no python or node runtime found for local gateway relay" >&2',
+            "  exit 1",
+            "fi",
+            "RELAY_PID=$!",
+            f'printf "%s\\n" "$RELAY_PID" > {q_pid}',
+            "i=0",
+            'while [ "$i" -lt 100 ]; do',
+            f'  if [ -f {q_ready} ]; then',
+            "    echo OLYMPUS_GATEWAY_RELAY_READY",
+            "    exit 0",
+            "  fi",
+            '  if ! kill -0 "$RELAY_PID" 2>/dev/null; then',
+            f'    cat {q_log} >&2 || true',
+            "    exit 1",
+            "  fi",
+            "  sleep 0.1",
+            "  i=$((i + 1))",
+            "done",
+            f'cat {q_log} >&2 || true',
+            'echo "local gateway relay timed out waiting for readiness" >&2',
+            "exit 1",
+        ]
+    )
+
+
+def build_git_sanitize_command(expected_base_sha: str) -> str:
+    """Strip future git history, refs, tags, remotes, reflogs, and unreachable objects.
+
+    Replaces ``.git`` via a local ``--depth=1 --no-tags`` fetch of ``HEAD`` so the exact
+    ``base_commit`` SHA and working tree remain intact while making any future commit
+    object unreachable and physically absent from ``.git``.
+    """
+    q_expected = shlex.quote(expected_base_sha.strip())
+    return "\n".join(
+        [
+            _GIT_SANITIZE_MARKER,
+            "set -eu",
+            f"EXPECTED={q_expected}",
+            'BASE=$(git -c safe.directory="$PWD" rev-parse --verify HEAD^{commit})',
+            'if [ "$BASE" != "$EXPECTED" ]; then',
+            '  echo "base HEAD mismatch: expected $EXPECTED got $BASE" >&2',
+            "  exit 1",
+            "fi",
+            'GIT_DIR=$(git -c safe.directory="$PWD" rev-parse --git-dir)',
+            'if [ ! -d "$GIT_DIR" ]; then',
+            '  echo "unsupported non-directory git dir: $GIT_DIR" >&2',
+            "  exit 1",
+            "fi",
+            'TMPGIT=$(mktemp -d "${GIT_DIR}.olympus-clean.XXXXXX")',
+            'trap \'rm -rf "$TMPGIT"\' EXIT',
+            'git -C "$TMPGIT" init -q --bare',
+            'git -c safe.directory="$PWD" update-ref refs/heads/__olympus_base_export "$BASE"',
+            "PY=$(command -v python3 || command -v python || true)",
+            'if [ -n "$PY" ]; then',
+            '  FILE_URL=$("$PY" -c \'import os, urllib.parse; '
+            'print("file://" + urllib.parse.quote(os.getcwd(), safe="/"))\')',
+            "else",
+            '  FILE_URL="file://$PWD"',
+            "fi",
+            'if ! git -C "$TMPGIT" -c safe.directory=\'*\''
+            ' fetch -q --depth=1 --no-tags "$FILE_URL"'
+            ' refs/heads/__olympus_base_export:refs/heads/__olympus_tmp 2>/dev/null; then',
+            '  SRC_COUNT=$(git -c safe.directory="$PWD" rev-list --all --count)',
+            '  if [ "$SRC_COUNT" = "1" ]; then',
+            '    git -C "$TMPGIT" -c safe.directory=\'*\''
+            ' fetch -q --no-tags "$FILE_URL"'
+            ' refs/heads/__olympus_base_export:refs/heads/__olympus_tmp',
+            "  else",
+            '    echo "shallow fetch failed during git anti-leakage sanitization" >&2',
+            "    exit 1",
+            "  fi",
+            "fi",
+            'rm -rf "$GIT_DIR"',
+            'mv "$TMPGIT" "$GIT_DIR"',
+            "trap - EXIT",
+            'git -c safe.directory="$PWD" config --bool core.bare false',
+            'git -c safe.directory="$PWD" update-ref --no-deref HEAD "$BASE"',
+            'git -c safe.directory="$PWD" update-ref -d '
+            "refs/heads/__olympus_tmp 2>/dev/null || true",
+            'rm -rf "$GIT_DIR/logs" "$GIT_DIR/FETCH_HEAD" "$GIT_DIR/ORIG_HEAD"'
+            ' "$GIT_DIR/MERGE_HEAD" "$GIT_DIR/CHERRY_PICK_HEAD" "$GIT_DIR/REVERT_HEAD"'
+            ' "$GIT_DIR"/BISECT_*',
+            'git -c safe.directory="$PWD" reset --mixed -q "$BASE"',
+            'NEW_HEAD=$(git -c safe.directory="$PWD" rev-parse --verify HEAD^{commit})',
+            'REMOTE_COUNT=$(git -c safe.directory="$PWD" remote | wc -l | tr -d " ")',
+            'REF_COUNT=$(git -c safe.directory="$PWD" for-each-ref | wc -l | tr -d " ")',
+            'COMMIT_COUNT=$(git -c safe.directory="$PWD" rev-list --all --count | tr -d " ")',
+            'if [ "$NEW_HEAD" != "$EXPECTED" ] || [ "$REMOTE_COUNT" != "0" ]'
+            ' || [ "$REF_COUNT" != "0" ] || [ "$COMMIT_COUNT" != "1" ]'
+            ' || [ -e "$GIT_DIR/logs" ]; then',
+            '  echo "anti-leakage verification failed: head=$NEW_HEAD commits=$COMMIT_COUNT'
+            ' refs=$REF_COUNT remotes=$REMOTE_COUNT" >&2',
+            "  exit 1",
+            "fi",
+            'printf \'OLYMPUS_GIT_SANITIZED={"head":"%s","commit_count":%s,'
+            '"ref_count":%s,"remote_count":%s}\\n\''
+            ' "$NEW_HEAD" "$COMMIT_COUNT" "$REF_COUNT" "$REMOTE_COUNT"',
+        ]
+    )
+
+
+def parse_git_sanitize_stdout(stdout: str, *, expected_base_sha: str) -> dict[str, Any]:
+    """Parse and fail-closed validate ``build_git_sanitize_command`` output."""
+    prefix = "OLYMPUS_GIT_SANITIZED="
+    for line in reversed(stdout.splitlines()):
+        stripped = line.strip()
+        if not stripped.startswith(prefix):
+            continue
+        raw_json = stripped[len(prefix) :]
+        try:
+            payload = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"invalid git sanitize payload: {raw_json!r}") from exc
+        if not isinstance(payload, dict):
+            raise RuntimeError("git sanitize payload is not a JSON object")
+        head = str(payload.get("head") or "")
+        commit_count = int(payload.get("commit_count") or 0)
+        ref_count = int(payload.get("ref_count") or 0)
+        remote_count = int(payload.get("remote_count") or 0)
+        if (
+            head != expected_base_sha
+            or commit_count != 1
+            or ref_count != 0
+            or remote_count != 0
+        ):
+            raise RuntimeError(
+                f"git anti-leakage gate rejected state: head={head!r} "
+                f"(expected {expected_base_sha!r}), commits={commit_count}, "
+                f"refs={ref_count}, remotes={remote_count}"
+            )
+        return payload
+    raise RuntimeError("git anti-leakage gate produced no verification marker")
+
+
+_ERROR_LINE_RE = re.compile(
+    r"(?i)(?:\b(?:traceback|assertionerror|runtimeerror|valueerror|typeerror|syntaxerror|"
+    r"importerror|modulenotfounderror|keyerror|attributeerror|oserror|ioerror|filenotfounderror|"
+    r"timeouterror|connectionerror|ratelimiterror|apierror|error|exception|fatal|failed)\b|"
+    r"\b(?:429|500|502|503|504)\b|too many requests|rate limit|connection refused|timed out|"
+    r"econnrefused|etimedout)"
+)
+_ISO_TIMESTAMP_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}[tT ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[zZ]|[+-]\d{2}:?\d{2})?\b"
+)
+_CLOCK_TIMESTAMP_RE = re.compile(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b")
+_HEX_TOKEN_RE = re.compile(r"\b0x[0-9a-fA-F]+\b|\b[0-9a-fA-F]{12,}\b")
+_NUMERIC_TOKEN_RE = re.compile(r"\b\d+(?:\.\d+)?(?:ms|s|m|h)?\b")
+
+
+def normalize_error_text(text: str) -> str:
+    """Normalize transient timestamps, addresses, and numbers from an error line."""
+    cleaned = _ISO_TIMESTAMP_RE.sub("<ts>", text.strip().lower())
+    cleaned = _CLOCK_TIMESTAMP_RE.sub("<ts>", cleaned)
+    cleaned = _HEX_TOKEN_RE.sub("<hex>", cleaned)
+    cleaned = _NUMERIC_TOKEN_RE.sub("<n>", cleaned)
+    return " ".join(cleaned.split())
+
+
+def _extract_jsonl_error_line(line: str) -> str | None:
+    stripped = line.strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        obj = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    if obj.get("type") == "error":
+        detail = obj.get("error") or obj.get("message") or stripped
+        return str(detail)
+    if obj.get("isError") is True:
+        tool = str(obj.get("toolName") or obj.get("tool") or "tool")
+        result = obj.get("result")
+        detail = ""
+        if isinstance(result, str):
+            detail = result
+        elif isinstance(result, Mapping):
+            detail = str(
+                result.get("error") or result.get("message") or result.get("content") or ""
+            )
+        return f"tool_error:{tool}:{detail[:240]}"
+    msg = obj.get("message")
+    if isinstance(msg, Mapping) and str(msg.get("stopReason") or "").lower() == "error":
+        err = str(msg.get("errorMessage") or msg.get("error") or "stopReason=error")
+        return f"assistant_error:{err[:240]}"
+    if obj.get("error") and isinstance(obj.get("error"), str):
+        return str(obj["error"])[:240]
+    return None
+
+
+def extract_error_signature(text: str, *, max_lines: int = 30) -> tuple[str, str]:
+    """Extract a normalized ``(signature, sample)`` from the newest error in ``text``."""
+    non_empty = [line.strip() for line in text.splitlines() if line.strip()]
+    if not non_empty:
+        return "", ""
+    window = non_empty[-max_lines:]
+    for line in reversed(window):
+        jsonl_err = _extract_jsonl_error_line(line)
+        if jsonl_err:
+            norm = normalize_error_text(jsonl_err)
+            if norm:
+                sig = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+                return sig, jsonl_err[:200]
+        if _ERROR_LINE_RE.search(line):
+            norm = normalize_error_text(line)
+            if norm:
+                sig = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+                return sig, line[:200]
+    return "", ""
+
+
+@dataclass(frozen=True)
+class StallDetectionConfig:
+    """Configuration for progress-based agent stall detection."""
+
+    check_interval_sec: float = DEFAULT_STALL_CHECK_INTERVAL_SEC
+    idle_threshold_sec: float = DEFAULT_STALL_IDLE_THRESHOLD_SEC
+    repeat_error_threshold: int = DEFAULT_STALL_REPEAT_ERROR_THRESHOLD
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "check_interval_sec",
+            validate_stall_check_interval(
+                self.check_interval_sec, name="check_interval_sec"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "idle_threshold_sec",
+            validate_stall_idle_threshold(
+                self.idle_threshold_sec, name="idle_threshold_sec"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "repeat_error_threshold",
+            validate_stall_repeat_error_threshold(
+                self.repeat_error_threshold, name="repeat_error_threshold"
+            ),
+        )
+
+    @property
+    def enabled(self) -> bool:
+        return self.check_interval_sec > 0.0
+
+
+@dataclass(frozen=True)
+class StallProbeSnapshot:
+    """Point-in-time progress observation of a running container agent."""
+
+    workspace_digest: str
+    workspace_dirty: bool
+    output_bytes: int
+    db_event_count: int = 0
+    error_signature: str = ""
+    error_sample: str = ""
+    head_sha: str = ""
+
+
+@dataclass(frozen=True)
+class StallDecision:
+    """Deterministic verdict returned by ``StallMonitor.observe``."""
+
+    stalled: bool
+    reason: str = ""
+    idle_sec: float = 0.0
+    repeated_error_count: int = 0
+    checks_performed: int = 0
+
+
+class StallMonitor:
+    """Pure state machine deciding whether an agent is progressing or stalled."""
+
+    def __init__(
+        self,
+        config: StallDetectionConfig,
+        *,
+        start_time: float,
+        baseline: StallProbeSnapshot | None = None,
+    ) -> None:
+        self.config = config
+        self._last_snapshot: StallProbeSnapshot | None = baseline
+        self._last_progress_time: float = start_time
+        self._last_error_signature: str = baseline.error_signature if baseline else ""
+        self._repeated_error_count: int = 1 if (baseline and baseline.error_signature) else 0
+        self._checks_performed: int = 0
+
+    def observe(self, snapshot: StallProbeSnapshot, *, now: float) -> StallDecision:
+        self._checks_performed += 1
+        prev = self._last_snapshot
+        if prev is None:
+            self._last_snapshot = snapshot
+            self._last_progress_time = now
+            self._last_error_signature = snapshot.error_signature
+            self._repeated_error_count = 1 if snapshot.error_signature else 0
+            return StallDecision(
+                stalled=False,
+                idle_sec=0.0,
+                repeated_error_count=self._repeated_error_count,
+                checks_performed=self._checks_performed,
+            )
+
+        head_changed = bool(
+            prev.head_sha and snapshot.head_sha and snapshot.head_sha != prev.head_sha
+        )
+        if prev.workspace_digest == "":
+            workspace_changed = snapshot.workspace_dirty or head_changed
+        else:
+            workspace_changed = (snapshot.workspace_digest != prev.workspace_digest) or head_changed
+        output_grew = snapshot.output_bytes > prev.output_bytes
+        db_progressed = snapshot.db_event_count > prev.db_event_count
+        self._last_snapshot = snapshot
+
+        if workspace_changed:
+            self._last_progress_time = now
+            self._last_error_signature = snapshot.error_signature
+            self._repeated_error_count = 1 if snapshot.error_signature else 0
+            return StallDecision(
+                stalled=False,
+                idle_sec=0.0,
+                repeated_error_count=self._repeated_error_count,
+                checks_performed=self._checks_performed,
+            )
+
+        if output_grew or db_progressed:
+            if snapshot.error_signature:
+                if snapshot.error_signature == self._last_error_signature:
+                    self._repeated_error_count += 1
+                    if (
+                        self.config.repeat_error_threshold > 0
+                        and self._repeated_error_count >= self.config.repeat_error_threshold
+                    ):
+                        idle_sec = max(0.0, now - self._last_progress_time)
+                        sample = snapshot.error_sample or snapshot.error_signature
+                        return StallDecision(
+                            stalled=True,
+                            reason=(
+                                f"repeated_error_loop: identical error repeated "
+                                f"{self._repeated_error_count} checks without workspace "
+                                f"progress ({sample[:160]})"
+                            ),
+                            idle_sec=idle_sec,
+                            repeated_error_count=self._repeated_error_count,
+                            checks_performed=self._checks_performed,
+                        )
+                else:
+                    self._last_error_signature = snapshot.error_signature
+                    self._repeated_error_count = 1
+                    self._last_progress_time = now
+            else:
+                self._last_error_signature = ""
+                self._repeated_error_count = 0
+                self._last_progress_time = now
+
+        idle_sec = max(0.0, now - self._last_progress_time)
+        if idle_sec >= self.config.idle_threshold_sec:
+            return StallDecision(
+                stalled=True,
+                reason=(
+                    f"no_progress_idle: no workspace or meaningful output progress for "
+                    f"{idle_sec:.1f}s (threshold={self.config.idle_threshold_sec:g}s)"
+                ),
+                idle_sec=idle_sec,
+                repeated_error_count=self._repeated_error_count,
+                checks_performed=self._checks_performed,
+            )
+        return StallDecision(
+            stalled=False,
+            idle_sec=idle_sec,
+            repeated_error_count=self._repeated_error_count,
+            checks_performed=self._checks_performed,
+        )
+
+
+def build_stall_probe_command(
+    workspace: str,
+    *,
+    events_path: str | None = None,
+    db_path: str | None = None,
+    events_offset: int = 0,
+    db_offset: int = 0,
+) -> str:
+    """Build a lightweight in-container progress probe (workspace + delta events + db)."""
+    q_ws = shlex.quote(workspace)
+    q_events = shlex.quote(events_path or "")
+    q_db = shlex.quote(db_path or "")
+    q_ev_off = shlex.quote(str(max(0, int(events_offset))))
+    q_db_off = shlex.quote(str(max(0, int(db_offset))))
+    py_script = "\n".join(
+        [
+            "import hashlib, json, os, sqlite3, subprocess, sys",
+            "ws, events_path, db_path = sys.argv[1], sys.argv[2], sys.argv[3]",
+            "events_offset, db_offset = int(sys.argv[4]), int(sys.argv[5])",
+            "h = hashlib.sha256()",
+            "dirty = False",
+            "head_sha = ''",
+            "try:",
+            "    hd = subprocess.run("
+            "['git', '-c', f'safe.directory={ws}', 'rev-parse', '--verify', 'HEAD^{commit}'], "
+            "cwd=ws, capture_output=True, text=True, timeout=10)",
+            "    head_sha = (hd.stdout or '').strip()",
+            "    h.update(head_sha.encode('utf-8', 'replace'))",
+            "    h.update(b'\\0')",
+            "    st = subprocess.run("
+            "['git', '-c', f'safe.directory={ws}', '-c', 'core.quotepath=false', "
+            "'status', '--porcelain', '-uall', '-z'], "
+            "cwd=ws, capture_output=True, timeout=10)",
+            "    raw_status = st.stdout or b''",
+            "    dirty = bool(raw_status)",
+            "    h.update(raw_status)",
+            "    h.update(b'\\0')",
+            "    df = subprocess.run("
+            "['git', '-c', f'safe.directory={ws}', 'diff', 'HEAD'], "
+            "cwd=ws, capture_output=True, timeout=10)",
+            "    h.update(df.stdout or b'')",
+            "    h.update(b'\\0')",
+            "    entries = raw_status.split(b'\\0')",
+            "    untracked = []",
+            "    idx = 0",
+            "    while idx < len(entries):",
+            "        rec = entries[idx]",
+            "        idx += 1",
+            "        if not rec:",
+            "            continue",
+            "        if rec.startswith(b'?? '):",
+            "            untracked.append(rec[3:])",
+            "        elif len(rec) >= 2 and "
+            "(rec[0:1] in (b'R', b'C') or rec[1:2] in (b'R', b'C')):",
+            "            idx += 1",
+            "    ws_b = os.fsencode(ws)",
+            "    for rel_b in sorted(untracked)[:400]:",
+            "        full_b = os.path.join(ws_b, rel_b)",
+            "        h.update(rel_b)",
+            "        try:",
+            "            info = os.stat(full_b)",
+            "            h.update(f':{info.st_size}:{info.st_mtime_ns}:'.encode())",
+            "            if os.path.isfile(full_b) and info.st_size <= 1048576:",
+            "                with open(full_b, 'rb') as fh:",
+            "                    h.update(hashlib.sha256(fh.read()).digest())",
+            "        except OSError:",
+            "            pass",
+            "except Exception:",
+            "    pass",
+            "events_bytes = 0",
+            "events_tail = ''",
+            "if events_path and os.path.isfile(events_path):",
+            "    try:",
+            "        events_bytes = os.path.getsize(events_path)",
+            "        if events_bytes > events_offset:",
+            "            start_pos = max(events_offset, events_bytes - 4096)",
+            "            with open(events_path, 'rb') as fh:",
+            "                fh.seek(start_pos)",
+            "                events_tail = fh.read(events_bytes - start_pos)"
+            ".decode('utf-8', 'replace')",
+            "    except OSError:",
+            "        pass",
+            "db_events = 0",
+            "db_cursor = 0",
+            "db_error_tail = ''",
+            "if db_path and os.path.isfile(db_path):",
+            "    try:",
+            "        conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=2.0)",
+            "        cur = conn.cursor()",
+            "        row = cur.execute("
+            "'SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM events'"
+            ").fetchone()",
+            "        db_events = int(row[0] or 0) if row else 0",
+            "        db_cursor = int(row[1] or 0) if row else 0",
+            "        if db_cursor > db_offset:",
+            "            rows = cur.execute("
+            "'SELECT event_type, payload_json FROM events "
+            "WHERE rowid > ? ORDER BY rowid DESC LIMIT 10', (db_offset,)"
+            ").fetchall()",
+            "            parts = [f'{et} {pl or \"\"}' for et, pl in reversed(rows)]",
+            "            db_error_tail = '\\n'.join(parts)[-2048:]",
+            "        conn.close()",
+            "    except Exception:",
+            "        pass",
+            "out = {",
+            "    'workspace_digest': h.hexdigest(),",
+            "    'workspace_dirty': dirty,",
+            "    'head_sha': head_sha,",
+            "    'events_bytes': events_bytes,",
+            "    'events_tail': events_tail,",
+            "    'db_event_count': db_events,",
+            "    'db_cursor': db_cursor,",
+            "    'db_error_tail': db_error_tail,",
+            "}",
+            "print('OLYMPUS_STALL_PROBE=' + json.dumps(out, ensure_ascii=True))",
+        ]
+    )
+    return "\n".join(
+        [
+            _STALL_PROBE_MARKER,
+            "set +e",
+            "PY=''",
+            "for _cand in python3 python /opt/olympus/venv/bin/python "
+            "/tmp/olympus-venv/bin/python; do",
+            '  if command -v "$_cand" >/dev/null 2>&1 || [ -x "$_cand" ]; then',
+            '    PY="$_cand"; break',
+            "  fi",
+            "done",
+            'if [ -n "$PY" ]; then',
+            f'  "$PY" - {q_ws} {q_events} {q_db} {q_ev_off} {q_db_off} '
+            "<<'OLYMPUS_STALL_PROBE_EOF'",
+            py_script,
+            "OLYMPUS_STALL_PROBE_EOF",
+            "  exit $?",
+            "fi",
+            f"cd {q_ws} 2>/dev/null || exit 1",
+            'HD=$(git -c safe.directory="$PWD" rev-parse --verify HEAD^{commit} '
+            "2>/dev/null || true)",
+            'ST=$(git -c safe.directory="$PWD" status --porcelain -uall 2>/dev/null || true)',
+            'DIRTY=false; [ -n "$ST" ] && DIRTY=true',
+            'DIGEST=$(printf "%s\\n%s" "$HD" "$ST" '
+            "| (sha256sum 2>/dev/null || cksum) | awk '{print $1}')",
+            "EV_BYTES=0",
+            f"if [ -n {q_events} ] && [ -f {q_events} ]; then "
+            f'EV_BYTES=$(wc -c < {q_events} | tr -d " "); fi',
+            'printf \'OLYMPUS_STALL_PROBE={"workspace_digest":"%s","workspace_dirty":%s,'
+            '"head_sha":"%s","events_bytes":%s,"events_tail":"",'
+            '"db_event_count":0,"db_cursor":0,"db_error_tail":""}\\n\' '
+            '"$DIGEST" "$DIRTY" "$HD" "$EV_BYTES"',
+        ]
+    )
+
+
+def parse_stall_probe_stdout(stdout: str) -> dict[str, Any] | None:
+    """Parse ``OLYMPUS_STALL_PROBE={...}`` from container probe stdout."""
+    prefix = "OLYMPUS_STALL_PROBE="
+    for line in reversed(stdout.splitlines()):
+        stripped = line.strip()
+        if not stripped.startswith(prefix):
+            continue
+        with suppress(json.JSONDecodeError):
+            parsed = json.loads(stripped[len(prefix) :])
+            if isinstance(parsed, dict):
+                return parsed
+    return None
+
+
+class _LiveStreamState:
+    """Thread/task-safe tracker of incremental stdout/stderr bytes and recent tails."""
+
+    def __init__(self, *, max_delta_chars: int = 16384) -> None:
+        self._max_delta_chars = max_delta_chars
+        self.stdout_bytes: int = 0
+        self.stderr_bytes: int = 0
+        self._delta_chunks: list[str] = []
+        self._delta_len: int = 0
+        self._proc: asyncio.subprocess.Process | None = None
+
+    def bind_process(self, proc: asyncio.subprocess.Process) -> None:
+        self._proc = proc
+
+    def record_chunk(self, *, stream: Literal["stdout", "stderr"], data: bytes) -> None:
+        if not data:
+            return
+        if stream == "stdout":
+            self.stdout_bytes += len(data)
+        else:
+            self.stderr_bytes += len(data)
+        text = data.decode("utf-8", errors="replace")
+        self._delta_chunks.append(text)
+        self._delta_len += len(text)
+        if self._delta_len > self._max_delta_chars * 2:
+            joined = "".join(self._delta_chunks)[-self._max_delta_chars :]
+            self._delta_chunks = [joined]
+            self._delta_len = len(joined)
+
+    def consume_delta(self) -> tuple[int, str]:
+        total = self.stdout_bytes + self.stderr_bytes
+        if not self._delta_chunks:
+            return total, ""
+        text = "".join(self._delta_chunks)[-self._max_delta_chars :]
+        self._delta_chunks.clear()
+        self._delta_len = 0
+        return total, text
+
+    async def terminate_host_process(self) -> None:
+        proc = self._proc
+        if proc is None or proc.returncode is not None:
+            return
+        with suppress(ProcessLookupError, OSError):
+            proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except TimeoutError:
+            with suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with suppress(OSError, TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+
+
 @dataclass(frozen=True)
 class DockerBenchmarkTask:
     """One Harbor-format Docker benchmark task with a deterministic test script."""
@@ -867,7 +1995,12 @@ class EvalRunOptions:
     output_dir: Path
     source_root: Path = field(default_factory=default_project_root)
     providers_file: Path | None = None
-    network: str = "host"
+    network: str = DEFAULT_NETWORK_MODE
+    strip_git_history: bool = True
+    gateway_ports: tuple[int, ...] = ()
+    stall_check_interval_sec: float = DEFAULT_STALL_CHECK_INTERVAL_SEC
+    stall_idle_threshold_sec: float = DEFAULT_STALL_IDLE_THRESHOLD_SEC
+    stall_repeat_error_threshold: int = DEFAULT_STALL_REPEAT_ERROR_THRESHOLD
     uv_cache_dir: Path | None = None
     uv_python_dir: Path | None = None
     uv_bin: Path | None = None
@@ -899,6 +2032,34 @@ class EvalRunOptions:
                     name="agent_timeout_override_sec",
                 ),
             )
+        normalized_ports = tuple(
+            sorted({validate_gateway_port(p, name="gateway_ports") for p in self.gateway_ports})
+        )
+        object.__setattr__(self, "gateway_ports", normalized_ports)
+        object.__setattr__(
+            self,
+            "stall_check_interval_sec",
+            validate_stall_check_interval(
+                self.stall_check_interval_sec,
+                name="stall_check_interval_sec",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "stall_idle_threshold_sec",
+            validate_stall_idle_threshold(
+                self.stall_idle_threshold_sec,
+                name="stall_idle_threshold_sec",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "stall_repeat_error_threshold",
+            validate_stall_repeat_error_threshold(
+                self.stall_repeat_error_threshold,
+                name="stall_repeat_error_threshold",
+            ),
+        )
 
 
 @dataclass(frozen=True)
@@ -934,6 +2095,7 @@ class TrialResult:
     patch_status: str = "ok"
     drivers_used: list[str] = field(default_factory=list)
     agent_timeout_sec: float | None = None
+    stall_reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -984,6 +2146,7 @@ class TrialResult:
                 if raw_agent_timeout is None
                 else validate_agent_timeout(raw_agent_timeout, name="agent_timeout_sec")
             ),
+            stall_reason=str(payload.get("stall_reason") or ""),
         )
 
 
@@ -1504,6 +2667,8 @@ class _AgentExecutionOutcome:
     agent_duration_sec: float
     timed_out: bool
     termination_confirmed: bool
+    stalled: bool = False
+    stall_reason: str = ""
 
 
 def _normalize_pure_pi_extra_cli_args(args: Sequence[str]) -> list[str]:
@@ -2065,37 +3230,116 @@ def parse_pure_pi_jsonl(
     )
 
 
-def build_terminate_pgid_command(pgid_file: str = DEFAULT_AGENT_PGID_FILE) -> str:
-    """Terminate and wait for a timed-out in-container process group (POSIX/dash-safe)."""
+def build_terminate_pgid_command(
+    pgid_file: str = DEFAULT_AGENT_PGID_FILE,
+    *,
+    run_token: str | None = None,
+    exclude_pid_file: str = DEFAULT_GATEWAY_RELAY_PID_FILE,
+) -> str:
+    """Terminate and wait for an in-container agent process tree (including detached sessions)."""
     quoted = shlex.quote(pgid_file)
+    q_token = shlex.quote(run_token or "")
+    q_exclude = shlex.quote(exclude_pid_file)
     py_script = "\n".join(
         [
             "import errno, os, signal, sys, time",
-            "path = sys.argv[1]",
-            "if not os.path.exists(path):",
-            "    print('TERMINATED_NO_PGID')",
+            "path, run_token, exclude_path = sys.argv[1], sys.argv[2], sys.argv[3]",
+            "pgid = 0",
+            "if os.path.exists(path):",
+            "    raw = ''.join(ch for ch in open(path, encoding='utf-8').read() if ch.isdigit())",
+            "    if raw:",
+            "        pgid = int(raw)",
+            "if pgid <= 0 and not run_token:",
+            "    print('TERMINATED_NO_PGID' if not os.path.exists(path) "
+            "else 'TERMINATED_EMPTY_PGID')",
             "    raise SystemExit(0)",
-            "raw = ''.join(ch for ch in open(path, encoding='utf-8').read() if ch.isdigit())",
-            "if not raw:",
-            "    print('TERMINATED_EMPTY_PGID')",
-            "    raise SystemExit(0)",
-            "pgid = int(raw)",
-            "def _alive(gid):",
-            "    if os.path.isdir('/proc'):",
-            "        for name in os.listdir('/proc'):",
-            "            if not name.isdigit():",
+            "exclude_pids = {1}",
+            "if exclude_path and os.path.exists(exclude_path):",
+            "    try:",
+            "        ex_raw = ''.join(ch for ch in open(exclude_path, encoding='utf-8').read() "
+            "if ch.isdigit())",
+            "        if ex_raw:",
+            "            exclude_pids.add(int(ex_raw))",
+            "    except OSError:",
+            "        pass",
+            "def _read_proc_table():",
+            "    table = {}",
+            "    if not os.path.isdir('/proc'):",
+            "        return table",
+            "    for name in os.listdir('/proc'):",
+            "        if not name.isdigit():",
+            "            continue",
+            "        pid = int(name)",
+            "        try:",
+            "            stat_txt = open(f'/proc/{name}/stat', encoding='utf-8').read()",
+            "            rparen = stat_txt.rfind(')')",
+            "            fields = stat_txt[rparen + 2 :].split()",
+            "            state = fields[0]",
+            "            ppid = int(fields[1])",
+            "            pgrp = int(fields[2])",
+            "            sid = int(fields[3])",
+            "            table[pid] = (state, ppid, pgrp, sid)",
+            "        except (OSError, IndexError, ValueError):",
+            "            continue",
+            "    return table",
+            "def _self_ancestors(table):",
+            "    anc = set()",
+            "    cur = os.getpid()",
+            "    while cur > 1 and cur not in anc:",
+            "        anc.add(cur)",
+            "        entry = table.get(cur)",
+            "        if not entry:",
+            "            break",
+            "        cur = entry[1]",
+            "    return anc",
+            "token_bytes = (f'OLYMPUS_AGENT_RUN_TOKEN={run_token}'.encode('utf-8') "
+            "if run_token else b'')",
+            "def _has_token(pid):",
+            "    if not token_bytes:",
+            "        return False",
+            "    try:",
+            "        env_raw = open(f'/proc/{pid}/environ', 'rb').read()",
+            "        return token_bytes in env_raw.split(b'\\0')",
+            "    except OSError:",
+            "        return False",
+            "known_pids = set()",
+            "known_pgids = set()",
+            "if pgid > 1:",
+            "    known_pids.add(pgid)",
+            "    known_pgids.add(pgid)",
+            "def _discover_targets(table):",
+            "    protected_pids = exclude_pids | _self_ancestors(table)",
+            "    protected_pgids = {1}",
+            "    for pp in protected_pids:",
+            "        if pp in table:",
+            "            protected_pgids.add(table[pp][2])",
+            "    seeds = set()",
+            "    for pid, (state, ppid, pgrp, sid) in table.items():",
+            "        if pid in protected_pids or state in ('Z', 'X', 'x'):",
+            "            continue",
+            "        if pid in known_pids or pgrp in known_pgids or (pgid > 1 and sid == pgid):",
+            "            seeds.add(pid)",
+            "        elif _has_token(pid):",
+            "            seeds.add(pid)",
+            "    changed = True",
+            "    while changed:",
+            "        changed = False",
+            "        for pid, (state, ppid, pgrp, sid) in table.items():",
+            "            if pid in seeds or pid in protected_pids or state in ('Z', 'X', 'x'):",
             "                continue",
-            "            try:",
-            "                stat = open(f'/proc/{name}/stat', encoding='utf-8').read()",
-            "                rparen = stat.rfind(')')",
-            "                fields = stat[rparen + 2 :].split()",
-            "                state = fields[0]",
-            "                proc_pgrp = int(fields[2])",
-            "                if (int(name) == gid or proc_pgrp == gid) "
-            "and state not in ('Z', 'X', 'x'):",
-            "                    return True",
-            "            except OSError:",
-            "                continue",
+            "            if ppid in seeds:",
+            "                seeds.add(pid)",
+            "                changed = True",
+            "    known_pids.update(seeds)",
+            "    pgids = set()",
+            "    for pid in seeds:",
+            "        entry = table.get(pid)",
+            "        if entry and entry[2] > 1 and entry[2] not in protected_pgids:",
+            "            pgids.add(entry[2])",
+            "            known_pgids.add(entry[2])",
+            "    return seeds, pgids, protected_pids, protected_pgids",
+            "def _alive_without_proc(gid):",
+            "    if gid <= 1:",
             "        return False",
             "    for fn in (os.killpg, os.kill):",
             "        try:",
@@ -2110,16 +3354,39 @@ def build_terminate_pgid_command(pgid_file: str = DEFAULT_AGENT_PGID_FILE) -> st
             "                continue",
             "            return True",
             "    return False",
-            "def _signal_all(gid, sig):",
-            "    for fn in (os.killpg, os.kill):",
-            "        try:",
-            "            fn(gid, sig)",
-            "        except OSError:",
-            "            pass",
+            "def _signal_targets(sig):",
+            "    if os.path.isdir('/proc'):",
+            "        table = _read_proc_table()",
+            "        seeds, pgids, protected_pids, protected_pgids = _discover_targets(table)",
+            "        for gid in sorted(pgids | (known_pgids - protected_pgids)):",
+            "            if gid > 1 and gid not in protected_pgids:",
+            "                try:",
+            "                    os.killpg(gid, sig)",
+            "                except OSError:",
+            "                    pass",
+            "        for pid in sorted(seeds | (known_pids - protected_pids)):",
+            "            if pid > 1 and pid not in protected_pids:",
+            "                try:",
+            "                    os.kill(pid, sig)",
+            "                except OSError:",
+            "                    pass",
+            "        return",
+            "    if pgid > 1:",
+            "        for fn in (os.killpg, os.kill):",
+            "            try:",
+            "                fn(pgid, sig)",
+            "            except OSError:",
+            "                pass",
+            "def _any_alive():",
+            "    if os.path.isdir('/proc'):",
+            "        table = _read_proc_table()",
+            "        seeds, _, _, _ = _discover_targets(table)",
+            "        return bool(seeds)",
+            "    return _alive_without_proc(pgid)",
             "for sig in (signal.SIGTERM, signal.SIGKILL):",
-            "    _signal_all(pgid, sig)",
+            "    _signal_targets(sig)",
             "    for _ in range(10):",
-            "        if not _alive(pgid):",
+            "        if not _any_alive():",
             "            print('TERMINATED')",
             "            raise SystemExit(0)",
             "        time.sleep(0.2)",
@@ -2130,9 +3397,15 @@ def build_terminate_pgid_command(pgid_file: str = DEFAULT_AGENT_PGID_FILE) -> st
     return "\n".join(
         [
             "set +e",
-            'PY=$(command -v python3 || command -v python || true)',
+            "PY=''",
+            "for _cand in python3 python /opt/olympus/venv/bin/python "
+            "/tmp/olympus-venv/bin/python; do",
+            '  if command -v "$_cand" >/dev/null 2>&1 || [ -x "$_cand" ]; then',
+            '    PY="$_cand"; break',
+            "  fi",
+            "done",
             'if [ -n "$PY" ]; then',
-            f'  "$PY" - {quoted} <<\'OLYMPUS_TERM_PGID_EOF\'',
+            f'  "$PY" - {quoted} {q_token} {q_exclude} <<\'OLYMPUS_TERM_PGID_EOF\'',
             py_script,
             "OLYMPUS_TERM_PGID_EOF",
             "  exit $?",
@@ -2190,9 +3463,12 @@ def classify_failure(
     timed_out: bool,
     infra_error: bool,
     verifier_status: str = "ok",
+    stalled: bool = False,
 ) -> str:
     if infra_error:
         return "infra_error"
+    if stalled or status == "stalled":
+        return "stalled"
     if timed_out or status == "timeout":
         return "timeout"
     if verifier_status == "timeout":
@@ -2299,15 +3575,16 @@ class DockerWorkflowContainer:
         name: str | None = None,
         envs: Mapping[str, str] | None = None,
         mounts: Sequence[tuple[Path, str, bool]] = (),
-        network: str | None = "host",
+        network: str | None = DEFAULT_NETWORK_MODE,
         cli: DockerCli | None = None,
         ready_timeout_sec: float = 30.0,
     ) -> DockerWorkflowContainer:
         docker = cli or DockerCli()
         container = name or f"olympus-eval-{uuid.uuid4().hex[:12]}"
         args = ["run", "-d", "--name", container]
-        if network:
-            args.extend(["--network", network])
+        docker_network = resolve_docker_network_arg(network)
+        if docker_network:
+            args.extend(["--network", docker_network])
         for host_path, container_path, read_only in mounts:
             spec = f"{host_path}:{container_path}" + (":ro" if read_only else "")
             args.extend(["-v", spec])
@@ -2400,6 +3677,83 @@ class DockerWorkflowContainer:
             stdout=proc.stdout or "",
             stderr=proc.stderr or "",
             exit_code=proc.returncode,
+        )
+
+    async def exec_monitored(
+        self,
+        cmd: str,
+        *,
+        timeout: float | None,
+        cwd: str | None = None,
+        shell: str = "/bin/bash",
+        live_state: _LiveStreamState | None = None,
+    ) -> CmdResult:
+        """Execute a command while streaming live stdout/stderr bytes when using real docker."""
+        if live_state is None or self._cli._runner is not subprocess.run:
+            return await self.exec(cmd, timeout=timeout, cwd=cwd, shell=shell)
+        args = ["exec"]
+        if cwd:
+            args.extend(["-w", cwd])
+        args.extend([self.container_id, shell, "-c", cmd])
+        proc = await asyncio.create_subprocess_exec(
+            self._cli.binary,
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        live_state.bind_process(proc)
+        stdout_parts: list[bytes] = []
+        stderr_parts: list[bytes] = []
+
+        async def _drain(
+            stream: asyncio.StreamReader | None,
+            sink: list[bytes],
+            kind: Literal["stdout", "stderr"],
+        ) -> None:
+            if stream is None:
+                return
+            while True:
+                chunk = await stream.read(65536)
+                if not chunk:
+                    break
+                sink.append(chunk)
+                live_state.record_chunk(stream=kind, data=chunk)
+
+        readers = asyncio.gather(
+            _drain(proc.stdout, stdout_parts, "stdout"),
+            _drain(proc.stderr, stderr_parts, "stderr"),
+        )
+        try:
+            if timeout is not None:
+                await asyncio.wait_for(asyncio.gather(proc.wait(), readers), timeout=timeout)
+            else:
+                await asyncio.gather(proc.wait(), readers)
+        except TimeoutError:
+            await live_state.terminate_host_process()
+            with suppress(BaseException):
+                await asyncio.wait_for(readers, timeout=2.0)
+            timeout_label = f"{timeout:.0f}s" if timeout is not None else "unknown"
+            stderr_so_far = b"".join(stderr_parts).decode("utf-8", errors="replace")
+            timeout_note = f"docker exec timed out after {timeout_label}"
+            combined_err = (
+                f"{stderr_so_far}\n{timeout_note}" if stderr_so_far.strip() else timeout_note
+            )
+            return CmdResult(
+                stdout=b"".join(stdout_parts).decode("utf-8", errors="replace"),
+                stderr=combined_err,
+                exit_code=124,
+            )
+        except asyncio.CancelledError:
+            await live_state.terminate_host_process()
+            readers.cancel()
+            with suppress(BaseException):
+                await readers
+            raise
+
+        return CmdResult(
+            stdout=b"".join(stdout_parts).decode("utf-8", errors="replace"),
+            stderr=b"".join(stderr_parts).decode("utf-8", errors="replace"),
+            exit_code=proc.returncode if proc.returncode is not None else 1,
         )
 
     async def copy_bytes(self, container_path: str, payload: bytes | str) -> None:
@@ -2506,16 +3860,18 @@ class DockerWorkflowEvaluator:
         """Compute forwarded host proxy env vars with consistent NO_PROXY/no_proxy."""
         resolved: dict[str, str] = {}
         explicit_lower = {k.lower() for k in self.options.extra_envs}
-        forward_active = self.options.forward_host_proxy and self.options.network == "host"
+        network_mode = (self.options.network or "").strip().lower()
+        if network_mode in ("isolated", "none"):
+            for proxy_key in _PROXY_ENV_KEYS:
+                if proxy_key.lower() not in explicit_lower:
+                    resolved[proxy_key] = ""
+            if "no_proxy" not in explicit_lower:
+                resolved["NO_PROXY"] = "127.0.0.1,localhost,::1"
+                resolved["no_proxy"] = "127.0.0.1,localhost,::1"
+            return resolved
+        forward_active = self.options.forward_host_proxy and network_mode == "host"
         if forward_active:
-            for proxy_key in (
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "ALL_PROXY",
-                "http_proxy",
-                "https_proxy",
-                "all_proxy",
-            ):
+            for proxy_key in _PROXY_ENV_KEYS:
                 if proxy_key.lower() in explicit_lower:
                     continue
                 proxy_val = os.environ.get(proxy_key)
@@ -2729,6 +4085,11 @@ class DockerWorkflowEvaluator:
             "hillclimb_digest": "" if is_bare else _hillclimb_content_digest(task, arm),
             "allow_unsandboxed_repro": False if is_bare else self.options.allow_unsandboxed_repro,
             "network": self.options.network,
+            "strip_git_history": self.options.strip_git_history,
+            "gateway_ports": list(self.options.gateway_ports),
+            "stall_check_interval_sec": self.options.stall_check_interval_sec,
+            "stall_idle_threshold_sec": self.options.stall_idle_threshold_sec,
+            "stall_repeat_error_threshold": self.options.stall_repeat_error_threshold,
             "forward_host_proxy": self.options.forward_host_proxy,
             "proxy_envs_digest": hashlib.sha256(
                 json.dumps(proxy_envs, sort_keys=True, ensure_ascii=True).encode("utf-8")
@@ -3106,6 +4467,212 @@ class DockerWorkflowEvaluator:
             return DEFAULT_HILLCLIMB_CONTAINER_PATH
         return None
 
+    def _stall_config(self) -> StallDetectionConfig:
+        return StallDetectionConfig(
+            check_interval_sec=self.options.stall_check_interval_sec,
+            idle_threshold_sec=self.options.stall_idle_threshold_sec,
+            repeat_error_threshold=self.options.stall_repeat_error_threshold,
+        )
+
+    async def _exec_agent_with_stall_monitor(
+        self,
+        *,
+        container: DockerWorkflowContainer,
+        cmd: str,
+        workspace: str,
+        exec_timeout: float | None,
+        events_path: str | None = None,
+        db_path: str | None = None,
+        base_sha: str = "",
+    ) -> tuple[CmdResult, float, bool, bool, str, bool]:
+        """Run an in-container agent command with optional progress-based stall detection."""
+        stall_cfg = self._stall_config()
+        live_state = _LiveStreamState()
+        run_token = f"olympus-run-{uuid.uuid4().hex}"
+        tagged_cmd = f"export OLYMPUS_AGENT_RUN_TOKEN={shlex.quote(run_token)}\n{cmd}"
+        agent_start = time.monotonic()
+
+        if not stall_cfg.enabled:
+            agent_res = await container.exec(
+                tagged_cmd,
+                timeout=exec_timeout,
+                cwd=workspace,
+                shell="/bin/bash",
+            )
+            agent_duration = round(time.monotonic() - agent_start, 3)
+            timed_out = (
+                exec_timeout is not None
+                and agent_res.exit_code == 124
+                and "timed out" in agent_res.stderr.lower()
+            )
+            termination_confirmed = True
+            if timed_out:
+                term_res = await container.exec(
+                    build_terminate_pgid_command(
+                        DEFAULT_AGENT_PGID_FILE, run_token=run_token
+                    ),
+                    timeout=30,
+                    shell="/bin/sh",
+                )
+                termination_confirmed = (
+                    term_res.exit_code == 0 and "STILL_ALIVE" not in term_res.stdout
+                )
+            return agent_res, agent_duration, timed_out, False, "", termination_confirmed
+
+        baseline = StallProbeSnapshot(
+            workspace_digest="",
+            workspace_dirty=False,
+            output_bytes=0,
+            db_event_count=0,
+            head_sha=base_sha,
+        )
+        monitor = StallMonitor(stall_cfg, start_time=agent_start, baseline=baseline)
+        agent_task = asyncio.create_task(
+            container.exec_monitored(
+                tagged_cmd,
+                timeout=exec_timeout,
+                cwd=workspace,
+                shell="/bin/bash",
+                live_state=live_state,
+            )
+        )
+        stalled = False
+        stall_reason = ""
+        termination_confirmed = True
+        prev_events_bytes = 0
+        prev_db_events = 0
+        prev_db_cursor = 0
+
+        try:
+            while not agent_task.done():
+                done, _ = await asyncio.wait({agent_task}, timeout=stall_cfg.check_interval_sec)
+                if done:
+                    break
+                probe_res = await container.exec(
+                    build_stall_probe_command(
+                        workspace,
+                        events_path=events_path,
+                        db_path=db_path,
+                        events_offset=prev_events_bytes,
+                        db_offset=prev_db_cursor,
+                    ),
+                    timeout=30,
+                    cwd=workspace,
+                    shell="/bin/sh",
+                )
+                if agent_task.done():
+                    break
+                parsed_probe = (
+                    parse_stall_probe_stdout(probe_res.stdout)
+                    if probe_res.exit_code == 0
+                    else None
+                )
+                if parsed_probe is None:
+                    log.warning("stall probe returned no valid JSON; keeping prior baseline")
+                    continue
+
+                live_bytes, live_delta = live_state.consume_delta()
+                events_bytes = int(parsed_probe.get("events_bytes") or 0)
+                db_events = int(parsed_probe.get("db_event_count") or 0)
+                db_cursor = int(parsed_probe.get("db_cursor") or db_events)
+                total_output_bytes = live_bytes + events_bytes
+
+                error_sources: list[str] = []
+                if live_delta:
+                    error_sources.append(live_delta)
+                if events_bytes > prev_events_bytes:
+                    ev_tail = str(parsed_probe.get("events_tail") or "")
+                    if ev_tail:
+                        error_sources.append(ev_tail)
+                if db_cursor > prev_db_cursor or db_events > prev_db_events:
+                    db_tail = str(parsed_probe.get("db_error_tail") or "")
+                    if db_tail:
+                        error_sources.append(db_tail)
+                prev_events_bytes = max(prev_events_bytes, events_bytes)
+                prev_db_events = max(prev_db_events, db_events)
+                prev_db_cursor = max(prev_db_cursor, db_cursor)
+
+                error_sig, error_sample = (
+                    extract_error_signature("\n".join(error_sources))
+                    if error_sources
+                    else ("", "")
+                )
+                snapshot = StallProbeSnapshot(
+                    workspace_digest=str(parsed_probe.get("workspace_digest") or ""),
+                    workspace_dirty=bool(parsed_probe.get("workspace_dirty")),
+                    output_bytes=total_output_bytes,
+                    db_event_count=db_events,
+                    error_signature=error_sig,
+                    error_sample=error_sample,
+                    head_sha=str(parsed_probe.get("head_sha") or ""),
+                )
+                decision = monitor.observe(snapshot, now=time.monotonic())
+                if decision.stalled:
+                    stalled = True
+                    stall_reason = decision.reason
+                    log.warning("Agent stalled (%s); terminating process tree", stall_reason)
+                    term_res = await container.exec(
+                        build_terminate_pgid_command(
+                            DEFAULT_AGENT_PGID_FILE, run_token=run_token
+                        ),
+                        timeout=30,
+                        shell="/bin/sh",
+                    )
+                    termination_confirmed = (
+                        term_res.exit_code == 0 and "STILL_ALIVE" not in term_res.stdout
+                    )
+                    try:
+                        await asyncio.wait_for(asyncio.shield(agent_task), timeout=10.0)
+                    except TimeoutError:
+                        await live_state.terminate_host_process()
+                        try:
+                            await asyncio.wait_for(asyncio.shield(agent_task), timeout=5.0)
+                        except TimeoutError:
+                            agent_task.cancel()
+                    break
+
+            if agent_task.cancelled():
+                agent_res = CmdResult(
+                    stdout="",
+                    stderr=f"agent terminated after stall: {stall_reason}",
+                    exit_code=124,
+                )
+            else:
+                try:
+                    agent_res = await agent_task
+                except asyncio.CancelledError:
+                    if not stalled:
+                        raise
+                    agent_res = CmdResult(
+                        stdout="",
+                        stderr=f"agent terminated after stall: {stall_reason}",
+                        exit_code=124,
+                    )
+        except BaseException:
+            if not agent_task.done():
+                agent_task.cancel()
+                with suppress(BaseException):
+                    await agent_task
+            raise
+
+        agent_duration = round(time.monotonic() - agent_start, 3)
+        timed_out = (
+            not stalled
+            and exec_timeout is not None
+            and agent_res.exit_code == 124
+            and "timed out" in agent_res.stderr.lower()
+        )
+        if timed_out:
+            term_res = await container.exec(
+                build_terminate_pgid_command(DEFAULT_AGENT_PGID_FILE, run_token=run_token),
+                timeout=30,
+                shell="/bin/sh",
+            )
+            termination_confirmed = (
+                term_res.exit_code == 0 and "STILL_ALIVE" not in term_res.stdout
+            )
+        return agent_res, agent_duration, timed_out, stalled, stall_reason, termination_confirmed
+
     async def _run_olympus_agent(
         self,
         *,
@@ -3118,6 +4685,7 @@ class DockerWorkflowEvaluator:
         pi_bin: str | None,
         agent_timeout: float | None,
         secrets: Sequence[str],
+        base_sha: str = "",
     ) -> _AgentExecutionOutcome:
         session_cmd = build_session_start_command(
             olympus_bin=olympus_bin,
@@ -3130,14 +4698,22 @@ class DockerWorkflowEvaluator:
             pi_bin=pi_bin,
         )
         exec_timeout = effective_subprocess_timeout(agent_timeout)
-        agent_start = time.monotonic()
-        agent_res = await container.exec(
-            session_cmd,
-            timeout=exec_timeout,
-            cwd=workspace,
-            shell="/bin/bash",
+        db_path = f"{DEFAULT_STATE_DIR}/olympus.db"
+        (
+            agent_res,
+            agent_duration,
+            timed_out,
+            stalled,
+            stall_reason,
+            termination_confirmed,
+        ) = await self._exec_agent_with_stall_monitor(
+            container=container,
+            cmd=session_cmd,
+            workspace=workspace,
+            exec_timeout=exec_timeout,
+            db_path=db_path,
+            base_sha=base_sha,
         )
-        agent_duration = round(time.monotonic() - agent_start, 3)
 
         _atomic_write_text(
             trial_dir / "agent_stdout.log",
@@ -3148,30 +4724,18 @@ class DockerWorkflowEvaluator:
             _redact_text(agent_res.stderr, secrets),
         )
 
-        timed_out = (
-            exec_timeout is not None
-            and agent_res.exit_code == 124
-            and "timed out" in agent_res.stderr.lower()
-        )
-        termination_confirmed = True
-        if timed_out:
-            term_res = await container.exec(
-                build_terminate_pgid_command(DEFAULT_AGENT_PGID_FILE),
-                timeout=30,
-                shell="/bin/sh",
-            )
-            termination_confirmed = (
-                term_res.exit_code == 0 and "STILL_ALIVE" not in term_res.stdout
-            )
-
         envelope = parse_session_envelope(agent_res.stdout)
         if envelope is None:
             raw_err = agent_res.stderr or agent_res.stdout
             err_detail = _tail(_redact_text(raw_err, secrets))
             envelope = SessionEnvelopeView.failure(
-                "olympus session timed out"
-                if timed_out
-                else (err_detail or "olympus session produced no JSON envelope")
+                f"olympus session stalled: {stall_reason}"
+                if stalled
+                else (
+                    "olympus session timed out"
+                    if timed_out
+                    else (err_detail or "olympus session produced no JSON envelope")
+                )
             )
         run_id = envelope.run_id
 
@@ -3185,7 +4749,6 @@ class DockerWorkflowEvaluator:
         env_usage = normalize_token_usage(envelope.raw.get("token_usage"))
         if env_usage is not None:
             usage = env_usage
-        db_path = f"{DEFAULT_STATE_DIR}/olympus.db"
         budget_res = await container.exec(
             build_budget_settled_command(db_path, run_id or None),
             timeout=30,
@@ -3221,6 +4784,8 @@ class DockerWorkflowEvaluator:
             agent_duration_sec=agent_duration,
             timed_out=timed_out,
             termination_confirmed=termination_confirmed,
+            stalled=stalled,
+            stall_reason=stall_reason,
         )
 
     async def _run_pure_pi_agent(
@@ -3235,6 +4800,7 @@ class DockerWorkflowEvaluator:
         agent_timeout: float | None,
         secrets: Sequence[str],
         append_system_prompt_path: str | None = None,
+        base_sha: str = "",
     ) -> _AgentExecutionOutcome:
         pi_cmd = build_pure_pi_command(
             pi_bin=pi_bin,
@@ -3247,30 +4813,21 @@ class DockerWorkflowEvaluator:
             pgid_file=DEFAULT_AGENT_PGID_FILE,
         )
         exec_timeout = effective_subprocess_timeout(agent_timeout)
-        agent_start = time.monotonic()
-        agent_res = await container.exec(
-            pi_cmd,
-            timeout=exec_timeout,
-            cwd=workspace,
-            shell="/bin/bash",
+        (
+            agent_res,
+            agent_duration,
+            timed_out,
+            stalled,
+            stall_reason,
+            termination_confirmed,
+        ) = await self._exec_agent_with_stall_monitor(
+            container=container,
+            cmd=pi_cmd,
+            workspace=workspace,
+            exec_timeout=exec_timeout,
+            events_path=DEFAULT_PURE_PI_EVENTS_PATH,
+            base_sha=base_sha,
         )
-        agent_duration = round(time.monotonic() - agent_start, 3)
-
-        timed_out = (
-            exec_timeout is not None
-            and agent_res.exit_code == 124
-            and "timed out" in agent_res.stderr.lower()
-        )
-        termination_confirmed = True
-        if timed_out:
-            term_res = await container.exec(
-                build_terminate_pgid_command(DEFAULT_AGENT_PGID_FILE),
-                timeout=30,
-                shell="/bin/sh",
-            )
-            termination_confirmed = (
-                term_res.exit_code == 0 and "STILL_ALIVE" not in term_res.stdout
-            )
 
         events_res = await container.exec(
             build_pure_pi_events_read_command(DEFAULT_PURE_PI_EVENTS_PATH),
@@ -3320,6 +4877,8 @@ class DockerWorkflowEvaluator:
             agent_duration_sec=agent_duration,
             timed_out=timed_out,
             termination_confirmed=termination_confirmed,
+            stalled=stalled,
+            stall_reason=stall_reason,
         )
 
     async def run_trial(
@@ -3343,9 +4902,11 @@ class DockerWorkflowEvaluator:
         patch_status = "not_captured"
         run_id = ""
         verifier_tail = ""
+        stall_reason = ""
         effective_model = self._resolve_effective_model(arm)
         agent_timeout = self._resolve_agent_timeout(task)
         container: DockerWorkflowContainer | None = None
+        gateway_relay: LocalGatewayRelay | None = None
         trial_secrets: tuple[str, ...] = self._known_secrets
 
         try:
@@ -3443,6 +5004,8 @@ class DockerWorkflowEvaluator:
                         )
                     )
                     envs["UV_CACHE_DIR"] = "/root/.cache/uv"
+                    if is_isolated_network(self.options.network) and "UV_OFFLINE" not in envs:
+                        envs["UV_OFFLINE"] = "1"
                 if self.options.uv_bin and self.options.uv_bin.is_file():
                     uv_host = self.options.uv_bin.expanduser().resolve()
                     mounts.append((uv_host, DEFAULT_HOST_UV_CONTAINER_PATH, True))
@@ -3501,6 +5064,28 @@ class DockerWorkflowEvaluator:
                                 )
                             )
 
+            gateway_targets: tuple[LocalGatewayTarget, ...] = ()
+            if is_isolated_network(self.options.network):
+                gateway_targets, remote_gateway_urls = discover_local_gateway_targets(
+                    providers_file=self.options.providers_file,
+                    arm_base_url=arm.base_url,
+                    pure_pi_models_json=(
+                        pure_pi_gateway.models_json if pure_pi_gateway is not None else None
+                    ),
+                    container_envs=envs,
+                    explicit_ports=self.options.gateway_ports,
+                )
+                if gateway_targets:
+                    gateway_relay = LocalGatewayRelay(gateway_targets)
+                    relay_socket_dir = await gateway_relay.start()
+                    mounts.append((relay_socket_dir, DEFAULT_GATEWAY_RELAY_CONTAINER_DIR, False))
+                elif remote_gateway_urls:
+                    log.warning(
+                        "Isolated network mode active with remote LLM endpoints %s and no "
+                        "local loopback gateway; container cannot reach external hosts directly",
+                        remote_gateway_urls,
+                    )
+
             container = await DockerWorkflowContainer.create(
                 image=image_id or image,
                 envs=envs,
@@ -3553,6 +5138,26 @@ class DockerWorkflowEvaluator:
                             "opencode",
                             arm.label,
                         )
+            if gateway_relay is not None and gateway_targets:
+                relay_res = await container.exec(
+                    build_gateway_relay_command(
+                        gateway_targets,
+                        socket_dir=DEFAULT_GATEWAY_RELAY_CONTAINER_DIR,
+                    ),
+                    timeout=30,
+                    shell="/bin/sh",
+                )
+                if (
+                    relay_res.exit_code != 0
+                    or "OLYMPUS_GATEWAY_RELAY_READY" not in relay_res.stdout
+                ):
+                    detail = _tail(
+                        _redact_text(relay_res.stderr or relay_res.stdout, trial_secrets)
+                    )
+                    raise RuntimeError(
+                        f"failed to start in-container local gateway relay: {detail}"
+                    )
+
             workspace = await self._discover_workspace(container)
 
             prep_lines = [
@@ -3586,6 +5191,20 @@ class DockerWorkflowEvaluator:
                 )
             base_sha = sha_lines[-1]
 
+            if self.options.strip_git_history:
+                sanitize_res = await container.exec(
+                    build_git_sanitize_command(base_sha),
+                    timeout=60,
+                    cwd=workspace,
+                    shell="/bin/sh",
+                )
+                if sanitize_res.exit_code != 0:
+                    detail = _tail(
+                        _redact_text(sanitize_res.stderr or sanitize_res.stdout, trial_secrets)
+                    )
+                    raise RuntimeError(f"git anti-leakage sanitization failed: {detail}")
+                parse_git_sanitize_stdout(sanitize_res.stdout, expected_base_sha=base_sha)
+
             await container.copy_bytes(DEFAULT_INSTRUCTION_CONTAINER_PATH, task.instruction)
             hillclimb_path = (
                 None
@@ -3611,6 +5230,7 @@ class DockerWorkflowEvaluator:
                         if pstack_skills_prompt is not None
                         else None
                     ),
+                    base_sha=base_sha,
                 )
             else:
                 outcome = await self._run_olympus_agent(
@@ -3623,6 +5243,7 @@ class DockerWorkflowEvaluator:
                     pi_bin=pi_bin,
                     agent_timeout=agent_timeout,
                     secrets=trial_secrets,
+                    base_sha=base_sha,
                 )
 
             envelope = outcome.envelope
@@ -3632,6 +5253,8 @@ class DockerWorkflowEvaluator:
             run_id = outcome.run_id
             agent_duration = outcome.agent_duration_sec
             timed_out = outcome.timed_out
+            stalled = outcome.stalled
+            stall_reason = _redact_text(outcome.stall_reason, trial_secrets)
             termination_confirmed = outcome.termination_confirmed
             effective_model = self._resolve_effective_model(arm, envelope)
 
@@ -3657,7 +5280,9 @@ class DockerWorkflowEvaluator:
                 _atomic_write_text(trial_dir / "final.patch", patch_text)
                 patch_lines, patch_files = _patch_stats(patch_text)
             else:
-                patch_status = "skipped_unterminated_timeout"
+                patch_status = (
+                    "skipped_unterminated_stall" if stalled else "skipped_unterminated_timeout"
+                )
                 _atomic_write_text(trial_dir / "final.patch", "")
 
             reward: float | None = None
@@ -3666,7 +5291,18 @@ class DockerWorkflowEvaluator:
             verifier_tail = ""
             verifier_exit_code = 0
 
-            if timed_out:
+            if stalled:
+                verifier_status = "skipped_agent_stalled"
+                verifier_tail = (
+                    f"verifier skipped after agent stall ({stall_reason})"
+                    if termination_confirmed
+                    else (
+                        "verifier skipped: stalled agent process group remained alive "
+                        f"({stall_reason})"
+                    )
+                )
+                _atomic_write_text(trial_dir / "verifier.log", verifier_tail + "\n")
+            elif timed_out:
                 verifier_status = "skipped_agent_timeout"
                 verifier_tail = (
                     "verifier skipped after agent timeout"
@@ -3741,19 +5377,25 @@ class DockerWorkflowEvaluator:
                             reward = parsed_reward
                             resolved = reward >= 1.0
 
-            status = "timeout" if timed_out else envelope.status
+            status = "stalled" if stalled else ("timeout" if timed_out else envelope.status)
             failure_category = classify_failure(
                 resolved=resolved,
                 status=status,
                 patch_lines=patch_lines,
                 timed_out=timed_out,
+                stalled=stalled,
                 infra_error=False,
                 verifier_status=verifier_status,
             )
             failure_excerpt = ""
             if not resolved:
                 parts: list[str] = []
-                if timed_out:
+                if stalled:
+                    parts.append(
+                        f"agent stalled: {stall_reason}"
+                        + ("" if termination_confirmed else " (process group still alive)")
+                    )
+                elif timed_out:
                     parts.append(
                         f"agent timed out after {format_agent_timeout(agent_timeout)}"
                         + ("" if termination_confirmed else " (process group still alive)")
@@ -3808,6 +5450,7 @@ class DockerWorkflowEvaluator:
                 patch_status=patch_status,
                 drivers_used=drivers_used,
                 agent_timeout_sec=agent_timeout,
+                stall_reason=stall_reason,
             )
         except Exception as exc:
             log.error(
@@ -3855,11 +5498,15 @@ class DockerWorkflowEvaluator:
                 patch_status=patch_status,
                 drivers_used=drivers_used,
                 agent_timeout_sec=agent_timeout,
+                stall_reason=stall_reason,
             )
         finally:
             if container is not None and not self.options.keep_containers:
                 with suppress(RuntimeError):
                     await asyncio.shield(container.kill())
+            if gateway_relay is not None:
+                with suppress(OSError, RuntimeError):
+                    await asyncio.shield(gateway_relay.stop())
 
         _atomic_write_text(
             result_path,
@@ -3957,6 +5604,9 @@ def summarize_scorecard(
             "valid_trials": len(valid_rows),
             "infra_or_verifier_errors": total - len(valid_rows),
             "resolved": resolved,
+            "stalled": sum(
+                1 for r in arm_rows if r.status == "stalled" or r.failure_category == "stalled"
+            ),
             "resolve_rate": round(resolved / total, 4) if total else 0.0,
             "valid_resolve_rate": round(resolved / len(valid_rows), 4) if valid_rows else 0.0,
             "total_tokens": sum(tokens),
@@ -4023,6 +5673,7 @@ def summarize_scorecard(
             "arm": r.arm,
             "failure_category": r.failure_category,
             "status": r.status,
+            "stall_reason": r.stall_reason,
             "reward": r.reward,
             "patch_lines": r.patch_lines,
             "patch_status": r.patch_status,
@@ -4275,8 +5926,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--network",
-        default="host",
-        help="Docker network mode (default: host for local key-ledger proxy access).",
+        default=DEFAULT_NETWORK_MODE,
+        help=(
+            "Docker network mode (default: isolated = --network none + local loopback "
+            "gateway UDS relay; also supports host, none, or a named Docker network)."
+        ),
+    )
+    parser.add_argument(
+        "--gateway-port",
+        action="append",
+        type=_parse_gateway_port_arg,
+        default=[],
+        help=(
+            "Additional local loopback LLM gateway TCP port to expose to isolated containers "
+            "via UDS relay (repeatable)."
+        ),
+    )
+    parser.add_argument(
+        "--no-strip-git-history",
+        action="store_true",
+        help=(
+            "Disable the anti-leakage git history stripping gate inside containers "
+            "(for local debugging only)."
+        ),
     )
     parser.add_argument(
         "--no-forward-proxy",
@@ -4363,6 +6035,39 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Override per-task agent timeout in seconds (0 = unlimited).",
     )
     parser.add_argument(
+        "--stall-check-interval",
+        type=_parse_stall_check_interval_arg,
+        default=DEFAULT_STALL_CHECK_INTERVAL_SEC,
+        help=(
+            "Progress-based stall detection check interval in seconds "
+            f"(default: {int(DEFAULT_STALL_CHECK_INTERVAL_SEC)}; 0 disables)."
+        ),
+    )
+    parser.add_argument(
+        "--stall-idle-threshold",
+        type=_parse_stall_idle_threshold_arg,
+        default=DEFAULT_STALL_IDLE_THRESHOLD_SEC,
+        help=(
+            "Maximum seconds without workspace or meaningful output progress before "
+            f"marking a trial stalled (default: {int(DEFAULT_STALL_IDLE_THRESHOLD_SEC)})."
+        ),
+    )
+    parser.add_argument(
+        "--stall-repeat-error-threshold",
+        type=_parse_stall_repeat_error_threshold_arg,
+        default=DEFAULT_STALL_REPEAT_ERROR_THRESHOLD,
+        help=(
+            "Consecutive checks repeating the same error without workspace progress "
+            f"before marking stalled (default: {DEFAULT_STALL_REPEAT_ERROR_THRESHOLD}; "
+            "0 disables)."
+        ),
+    )
+    parser.add_argument(
+        "--no-stall-detection",
+        action="store_true",
+        help="Disable progress-based stall detection.",
+    )
+    parser.add_argument(
         "--verifier-timeout",
         type=float,
         default=None,
@@ -4438,9 +6143,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             parsed = WorkflowArmSpec(**{**asdict(parsed), "extra_cli_args": extras})
         arms.append(parsed)
 
+    stall_check_interval = 0.0 if args.no_stall_detection else args.stall_check_interval
     if args.dry_run:
         plan = {
             "agent_timeout": format_agent_timeout(args.agent_timeout),
+            "network": args.network,
+            "strip_git_history": not args.no_strip_git_history,
+            "stall_detection": {
+                "enabled": stall_check_interval > 0.0,
+                "check_interval_sec": stall_check_interval,
+                "idle_threshold_sec": args.stall_idle_threshold,
+                "repeat_error_threshold": args.stall_repeat_error_threshold,
+            },
             "tasks": [
                 {
                     "task_id": t.task_id,
@@ -4520,6 +6234,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_dir=args.output_dir.expanduser().resolve(),
         providers_file=providers_file,
         network=args.network,
+        strip_git_history=not args.no_strip_git_history,
+        gateway_ports=tuple(args.gateway_port),
+        stall_check_interval_sec=stall_check_interval,
+        stall_idle_threshold_sec=args.stall_idle_threshold,
+        stall_repeat_error_threshold=args.stall_repeat_error_threshold,
         uv_cache_dir=uv_cache_dir,
         uv_python_dir=uv_python_dir,
         uv_bin=uv_bin,
