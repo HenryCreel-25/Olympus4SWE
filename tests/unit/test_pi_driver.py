@@ -2837,3 +2837,316 @@ def test_pi_env_injects_node_keepalive_preload_preserving_existing_node_options(
         )
     )
     assert env2["NODE_OPTIONS"].count(str(_NET_KEEPALIVE_PATH.resolve())) == 1
+
+
+def test_pi_rpc_length_truncation_auto_continues_and_recovers(tmp_path: Path) -> None:
+    """Issue #279: RPC Pi turns truncated with stopReason='length' send a bounded
+    continuation prompt on the same session and complete normally once recovered."""
+    fake = tmp_path / "fake_pi_length_recover.py"
+    fake.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+
+if "--help" in sys.argv:
+    print("Usage: pi --mode json|rpc --print")
+    sys.exit(0)
+
+prompts = []
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    cmd = json.loads(line)
+    if cmd.get("type") != "prompt":
+        continue
+    prompts.append(cmd)
+    if len(prompts) == 1:
+        print(json.dumps({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "length",
+                "content": [{"type": "thinking", "thinking": "cut off mid thought"}],
+                "usage": {"input": 100, "output": 16384, "reasoning": 16384},
+            },
+        }), flush=True)
+        print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+    else:
+        print(json.dumps({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "stop",
+                "content": [{"type": "text", "text": "recovered after length"}],
+                "usage": {"input": 120, "output": 50},
+            },
+        }), flush=True)
+        print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    trace = tmp_path / "trace_recover.jsonl"
+    _reset_pi_availability_cache()
+    try:
+        outcome = PiDriver(binary=str(fake)).run_turn(
+            DriverTurnRequest(
+                workspace_path=tmp_path,
+                env_root=tmp_path,
+                actor="hephaestus:build",
+                system_prompt="",
+                user_prompt="fix the bug",
+                read_only=False,
+                trace_path=trace,
+            )
+        )
+    finally:
+        _reset_pi_availability_cache()
+
+    assert outcome.completed is True
+    assert outcome.stop_reason == "final_response"
+    assert outcome.final_content == "recovered after length"
+    assert outcome.steps_taken == 2
+    trace_text = trace.read_text(encoding="utf-8")
+    assert '"pi.length_continue"' in trace_text
+
+
+def test_pi_rpc_length_truncation_caps_continuations_and_respects_max_steps(
+    tmp_path: Path,
+) -> None:
+    """Issue #279: length-truncation continuation is bounded to _MAX_LENGTH_CONTINUATIONS
+    and never exceeds an explicit max_steps cap."""
+    fake = tmp_path / "fake_pi_length_loop.py"
+    fake.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+
+if "--help" in sys.argv:
+    print("Usage: pi --mode json|rpc --print")
+    sys.exit(0)
+
+count = 0
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    cmd = json.loads(line)
+    if cmd.get("type") != "prompt":
+        continue
+    count += 1
+    print(json.dumps({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "stopReason": "length",
+            "content": [{"type": "text", "text": f"partial-{count}"}],
+            "usage": {"input": 100, "output": 16384},
+        },
+    }), flush=True)
+    print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    _reset_pi_availability_cache()
+    try:
+        # Uncapped max_steps -> 1 initial prompt + 2 bounded continuations = 3 steps total.
+        outcome_uncapped = PiDriver(binary=str(fake)).run_turn(
+            DriverTurnRequest(
+                workspace_path=tmp_path,
+                env_root=tmp_path,
+                actor="hephaestus:build",
+                system_prompt="",
+                user_prompt="fix the bug",
+                read_only=False,
+                max_steps=None,
+                trace_path=tmp_path / "trace_cap.jsonl",
+            )
+        )
+        # Explicit max_steps=1 -> no continuation beyond step 1.
+        outcome_capped = PiDriver(binary=str(fake)).run_turn(
+            DriverTurnRequest(
+                workspace_path=tmp_path,
+                env_root=tmp_path,
+                actor="hephaestus:build",
+                system_prompt="",
+                user_prompt="fix the bug",
+                read_only=False,
+                max_steps=1,
+                trace_path=tmp_path / "trace_max1.jsonl",
+            )
+        )
+    finally:
+        _reset_pi_availability_cache()
+
+    assert outcome_uncapped.completed is False
+    assert outcome_uncapped.stop_reason == "output_length_truncated"
+    assert outcome_uncapped.steps_taken == 3
+    assert outcome_uncapped.final_content == "partial-3"
+    assert outcome_capped.completed is False
+    assert outcome_capped.stop_reason == "output_length_truncated"
+    assert outcome_capped.steps_taken == 1
+    assert outcome_capped.final_content == "partial-1"
+
+
+def test_pi_rpc_length_continuation_close_cancel_and_write_failure_invariants(
+    tmp_path: Path,
+) -> None:
+    """Codex R1 regression for Issue #279:
+    1) Nonblocking _close_stdin while _write_command holds _stdin_lock never leaks an open pipe.
+    2) _write_command refuses non-abort commands once _cancel_requested is set (even before close).
+    3) Broken-pipe write failure during length continuation marks the turn failed, not completed."""
+    # Case 3: child closes stdin before emitting length + agent_settled and exits 0.
+    fake_broken = tmp_path / "fake_pi_broken_stdin.py"
+    fake_broken.write_text(
+        """#!/usr/bin/env python3
+import json, os, sys, time
+
+if "--help" in sys.argv:
+    print("Usage: pi --mode json|rpc --print")
+    sys.exit(0)
+
+line = sys.stdin.readline()
+if not line:
+    sys.exit(0)
+# Close OS stdin fd so the continuation write hits EPIPE/broken pipe.
+os.close(0)
+print(json.dumps({
+    "type": "message_end",
+    "message": {
+        "role": "assistant",
+        "stopReason": "length",
+        "content": [{"type": "text", "text": "truncated fragment"}],
+        "usage": {"input": 50, "output": 16384},
+    },
+}), flush=True)
+print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+time.sleep(0.15)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_broken.chmod(0o755)
+    _reset_pi_availability_cache()
+    try:
+        outcome_broken = PiDriver(binary=str(fake_broken)).run_turn(
+            DriverTurnRequest(
+                workspace_path=tmp_path,
+                env_root=tmp_path,
+                actor="hephaestus:build",
+                system_prompt="",
+                user_prompt="fix the bug",
+                read_only=False,
+                trace_path=tmp_path / "trace_broken.jsonl",
+            )
+        )
+    finally:
+        _reset_pi_availability_cache()
+
+    assert outcome_broken.completed is False
+    assert "failed to deliver length-continuation prompt" in outcome_broken.stop_reason
+
+    # Case 1 & 2: direct handle-level verification of _close_stdin-under-lock & cancel guard.
+    from olympus.harness.pi import _PiTurn
+
+    class _FakeStdin:
+        def __init__(self, on_flush: Any = None) -> None:
+            self.writes: list[bytes] = []
+            self.closed = False
+            self._on_flush = on_flush
+
+        def write(self, data: bytes) -> int:
+            self.writes.append(data)
+            return len(data)
+
+        def flush(self) -> None:
+            if self._on_flush is not None:
+                self._on_flush()
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeProc:
+        def __init__(self, stdin: _FakeStdin) -> None:
+            self.stdin = stdin
+
+    req = DriverTurnRequest(
+        workspace_path=tmp_path,
+        env_root=tmp_path,
+        actor="hephaestus:build",
+        system_prompt="",
+        user_prompt="hi",
+        read_only=False,
+    )
+    # Case 1: _close_stdin(nonblocking=True) triggered during flush while _stdin_lock is held.
+    handle1 = _PiTurn(
+        binary="pi",
+        request=req,
+        supports_rpc=True,
+        store=None,
+        run_id=None,
+        cancel_grace_seconds=1.0,
+        term_grace_seconds=1.0,
+        scope_guard_path=tmp_path / "missing.ts",
+        emit=None,
+    )
+    stdin1 = _FakeStdin(on_flush=lambda: handle1._close_stdin(nonblocking=True))
+    handle1._process = _FakeProc(stdin1)  # type: ignore[assignment]
+    assert handle1._write_command(
+        {"id": "olympus-length-continue-1", "type": "prompt", "message": "go"}
+    )
+    assert handle1._stdin_closed is True
+    assert handle1._stdin_fd_closed is True
+    assert stdin1.closed is True
+
+    # Case 2: once _cancel_requested is set, non-abort commands fail even before stdin closes.
+    handle2 = _PiTurn(
+        binary="pi",
+        request=req,
+        supports_rpc=True,
+        store=None,
+        run_id=None,
+        cancel_grace_seconds=1.0,
+        term_grace_seconds=1.0,
+        scope_guard_path=tmp_path / "missing.ts",
+        emit=None,
+    )
+    stdin2 = _FakeStdin()
+    handle2._process = _FakeProc(stdin2)  # type: ignore[assignment]
+    handle2._cancel_requested = True
+    assert handle2._write_command({"type": "abort"}, allow_after_cancel=True) is True
+    assert (
+        handle2._write_command(
+            {"id": "olympus-length-continue-1", "type": "prompt", "message": "go"}
+        )
+        is False
+    )
+    assert len(stdin2.writes) == 1
+    assert b'"abort"' in stdin2.writes[0]
+
+    # Case 4 (Codex R2): if cancel() fires while an in-flight write holds _stdin_lock,
+    # _write_command flushes the pending abort AND closes stdin before releasing.
+    handle3 = _PiTurn(
+        binary="pi",
+        request=req,
+        supports_rpc=True,
+        store=None,
+        run_id=None,
+        cancel_grace_seconds=1.0,
+        term_grace_seconds=1.0,
+        scope_guard_path=tmp_path / "missing.ts",
+        emit=None,
+    )
+
+    def _cancel_mid_write() -> None:
+        with handle3._lock:
+            handle3._cancel_requested = True
+            handle3._abort_pending = True
+        handle3._close_stdin(nonblocking=True)
+
+    stdin3 = _FakeStdin(on_flush=_cancel_mid_write)
+    handle3._process = _FakeProc(stdin3)  # type: ignore[assignment]
+    assert handle3._write_command({"id": "olympus-prompt", "type": "prompt", "message": "go"})
+    assert len(stdin3.writes) == 2
+    assert b'"abort"' in stdin3.writes[-1]
+    assert stdin3.closed is True
