@@ -32,7 +32,7 @@ export function RecordedArtifactCards({
     ) : null,
     ...logs.map(([id, log]) => (
       <Card title={t("检查日志 · {id}", { id })} key={`log-${id}`}>
-        <pre className="code-block scroller">{log}</pre>
+        <pre className="code-block scroller" data-task-check-log tabIndex={-1}>{log}</pre>
       </Card>
     )),
   ].filter(Boolean);

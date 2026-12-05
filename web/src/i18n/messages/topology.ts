@@ -1,5 +1,17 @@
 /** Copy for the topology surface. Chinese keys map to EN; English keys map to ZH. */
 export const EN: Record<string, string> = {
+  "就绪待派发": "Ready to dispatch",
+  "等待前置验收": "Waiting for dependencies",
+  "调度已暂停": "Dispatch paused",
+  "失败或阻断任务": "Failed or blocked tasks",
+  "任务调度摘要": "Task scheduling summary",
+  "当前等待验收": "Awaiting acceptance",
+  "查看任务检查日志": "View task check logs",
+  "查看预算用量": "View budget usage",
+  "继续派发就绪任务": "Resume dispatching ready tasks",
+  "继续当前运行，保留已验收任务。": "Continue this run and keep accepted tasks.",
+  "已请求从断点继续执行": "Resume requested from the last checkpoint",
+  "已提交 {taskId} 的重试请求": "Retry requested for {taskId}",
   "规格版本追溯": "Spec version history",
   "版本记录截至事件 #{n}": "Versions through event #{n}",
   "此时尚无规格版本或相关审批记录。": "No spec versions or related decisions at this point.",

@@ -2,6 +2,7 @@ import type { PostDagSummary, ProductVerificationView, RunProjection } from "../
 import { productArtifactUrl } from "../api/client";
 import { tr, useT } from "../i18n";
 import { dagGraphProps } from "../lib/graphProps";
+import { taskDispatchStates } from "../lib/taskDispatch";
 import {
   currentStage,
   DELIVERY_STATUS,
@@ -454,6 +455,16 @@ export function TopologyView({ workbench, state }: { workbench: Workbench; state
     !hasDag || (awaitingPlanApproval && state.openedPlanGraphHash !== projection?.plan?.content_hash);
   const approvedPlan = projection?.plan_approved ? projection.plan : null;
   const lanes = projection?.swimlanes || [];
+  const dispatch = projection ? [...taskDispatchStates(projection).values()] : [];
+  const dispatchCounts = [
+    { label: t("就绪待派发"), value: dispatch.filter(task => task.kind === "queued").length },
+    { label: t("等待前置验收"), value: dispatch.filter(task => task.kind === "waiting").length },
+    { label: t("依赖受阻"), value: dispatch.filter(task => task.kind === "blocked").length },
+    {
+      label: t("失败或阻断任务"),
+      value: projection?.dag.nodes.filter(task => task.status === "blocked" || task.status === "failed").length ?? 0,
+    },
+  ].filter(item => item.value > 0);
   return (
     <section
       className="view"
@@ -519,6 +530,11 @@ export function TopologyView({ workbench, state }: { workbench: Workbench; state
             </span>
           </div>
         </header>
+        {dispatchCounts.length > 0 && (
+          <div className="stat-band dag-dispatch" role="group" aria-label={t("任务调度摘要")}>
+            <StatCells items={dispatchCounts.map(item => ({ ...item, value: String(item.value) }))} />
+          </div>
+        )}
         {projection ? (
           <DagGraphHost {...dagGraphProps(projection, state.selectedTaskId, workbench.selectTask)} />
         ) : (

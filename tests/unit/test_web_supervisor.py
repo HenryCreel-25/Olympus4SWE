@@ -985,8 +985,9 @@ def test_ariadne_pause_cancels_worker_without_spending_a_review_cycle(tmp_path: 
             system = messages[0].content
             if "Execution Engineer (Hephaestus)" in system:
                 worker_models.append(model)
-                worker_in_flight.set()
-                assert release_worker.wait(5)
+                if "\nTask T1:" in messages[1].content and not worker_in_flight.is_set():
+                    worker_in_flight.set()
+                    assert release_worker.wait(10)
                 return LLMResponse(content="Worker completed")
             if "Independent Verifier (Argus)" in system:
                 reviews.append(model)
@@ -1012,21 +1013,29 @@ def test_ariadne_pause_cancels_worker_without_spending_a_review_cycle(tmp_path: 
             auto_approve=True,
         )
         run_id = started["run_id"]
-        assert worker_in_flight.wait(5)
+        assert worker_in_flight.wait(15)
+        accepted_before = store.get_run(run_id)["plan"].tasks[0]
+        assert accepted_before.task_id == "T0" and accepted_before.status == "accepted"
         paused = app.execute_command(run_id, {"action": "pause"})
         assert paused["projection"]["status"] == "paused"
         release_worker.set()
         supervisor.wait(run_id, timeout=10)
         snap = store.get_run(run_id)
-        task = snap["plan"].tasks[0]
+        task = next(task for task in snap["plan"].tasks if task.task_id == "T1")
         assert snap["status"] == "paused"
         assert task.status == "ready" and task.review_cycle == 0
-        assert worker_models == ["worker-role"] and not reviews
+        assert set(worker_models) == {"worker-role"} and not reviews
 
         resumed = app.execute_command(run_id, {"action": "resume", "sync": True})
         assert resumed["projection"]["status"] == "completed"
         assert set(worker_models) == {"worker-role"} and set(reviews) == {"reviewer-role"}
-        assert all(task.review_cycle == 0 for task in store.get_run(run_id)["plan"].tasks)
+        completed_plan = store.get_run(run_id)["plan"]
+        assert completed_plan.tasks[0] == accepted_before
+        assert all(task.review_cycle == 0 for task in completed_plan.tasks)
+        assert sum(
+            event.event_type == "task.leased" and event.payload.get("task_id") == "T0"
+            for event in store.list_events(run_id)
+        ) == 1
     finally:
         release_worker.set()
         supervisor.shutdown()

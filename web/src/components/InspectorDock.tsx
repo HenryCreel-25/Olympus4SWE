@@ -18,6 +18,7 @@ import {
   taskDisplayStatus,
   type Tab,
 } from "../lib/labels";
+import { taskDispatchStates } from "../lib/taskDispatch";
 import type { Workbench, WorkbenchState } from "../state/workbench";
 import { RecordedArtifactCards } from "./Artifacts";
 import { Badge, Card, KeyValues, Notice, ReceiptBlock, Row, SubPane, ToolRow } from "./ui";
@@ -128,7 +129,9 @@ const RETRY_LABELS: Record<string, string> = localized({
   failed: "本次自动重试失败",
 });
 
-function TaskBody({ workbench, state, projection, task }: { workbench: Workbench; state: WorkbenchState; projection: RunProjection; task: DagNode }) {
+function TaskBody({ workbench, state, projection, task, waitingOn }: {
+  workbench: Workbench; state: WorkbenchState; projection: RunProjection; task: DagNode; waitingOn?: string[];
+}) {
   const t = useT();
   if (state.activeTab === "artifacts") {
     return <RecordedArtifactCards artifacts={task.artifacts || {}} manifest={task.manifest_md} />;
@@ -212,6 +215,9 @@ function TaskBody({ workbench, state, projection, task }: { workbench: Workbench
           <Row label={t("前置任务")} mono>
             {(task.depends_on || []).join(", ") || t("（无）")}
           </Row>
+          {waitingOn?.length ? (
+            <Row label={t("当前等待验收")} mono>{waitingOn.join(", ")}</Row>
+          ) : null}
           <Row label={t("写入范围")} mono>
             {(task.write_scope || []).join(", ") || t("（只读）")}
           </Row>
@@ -249,13 +255,16 @@ function TaskBody({ workbench, state, projection, task }: { workbench: Workbench
 
 function taskDock(workbench: Workbench, state: WorkbenchState, projection: RunProjection, task: DagNode): DockContent {
   const meta = statusMeta(taskDisplayStatus(task, projection), task.accepted_risk_reason);
+  const dispatch = taskDispatchStates(projection).get(task.task_id);
+  const tone = dispatch?.kind === "blocked" ? "bad"
+    : dispatch?.kind === "paused" || dispatch?.kind === "budget" ? "warn" : meta.variant;
   const live = task.status === "running" || task.status === "verifying";
   const stream = task.subagent_stream || [];
   return {
     title: `${task.task_id} · ${task.title}`,
     stages: (
       <>
-        <Badge variant={meta.variant}>{`${meta.glyph} ${meta.label}`}</Badge>
+        <Badge variant={tone}>{`${meta.glyph} ${dispatch ? tr(dispatch.label) : meta.label}`}</Badge>
         <Badge>{tr("尝试 {attempt} / {max}", { attempt: task.attempt, max: task.max_cycles })}</Badge>
         <Badge>{tr("审查 {round} 轮", { round: task.review_cycle })}</Badge>
         {task.review_deferred ? <Badge variant="live">{tr("延后至 Post-DAG")}</Badge> : null}
@@ -281,7 +290,8 @@ function taskDock(workbench: Workbench, state: WorkbenchState, projection: RunPr
       <Notice level="info">{tr("该任务尚未执行工具调用")}</Notice>
     ),
     tabs: <Tabs workbench={workbench} active={state.activeTab} />,
-    body: <TaskBody workbench={workbench} state={state} projection={projection} task={task} />,
+    body: <TaskBody workbench={workbench} state={state} projection={projection} task={task}
+      waitingOn={dispatch?.kind === "waiting" ? dispatch.dependencies : undefined} />,
     receipt: <ReceiptBlock receipt={task.receipt} />,
   };
 }

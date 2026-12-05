@@ -337,6 +337,7 @@ export class Workbench {
   private listeners = new Set<() => void>();
   private toastTimer: number | undefined;
   private pendingAction: DialogConfig | null = null;
+  private recoveryRequests = new Set<string>();
   private lastBoardWorkspaceRefreshKey = "";
   private boardRequestSeq = 0;
   private userNavigated = false;
@@ -1158,11 +1159,14 @@ export class Workbench {
     return taskBlocker(this.state.projection, this.state.selectedTaskId)?.task_id || null;
   }
 
-  inspectBannerTask(): void {
+  inspectBannerTask(tab: Tab = "overview"): void {
     const taskId = this.bannerTaskId();
     if (!taskId) return;
-    this.state.activeTab = "overview";
+    this.state.activeTab = tab;
     this.selectTask(taskId);
+    if (tab === "artifacts") {
+      byId("dock-body")?.querySelector<HTMLElement>("[data-task-check-log]")?.focus();
+    }
   }
 
   inspectFailure(): void {
@@ -1334,9 +1338,27 @@ export class Workbench {
     this.toast(successMessage);
   }
 
+  recoveryPending(): boolean {
+    return Boolean(this.state.runId && this.recoveryRequests.has(this.state.runId));
+  }
+
+  private async sendRecoveryCommand(
+    body: CommandBody, successMessage: string, runId = this.state.runId,
+  ): Promise<void> {
+    if (!runId || runId !== this.state.runId || this.recoveryRequests.has(runId)) return;
+    this.recoveryRequests.add(runId);
+    this.commit(false);
+    try {
+      await this.sendCommand(body, successMessage, runId);
+    } finally {
+      this.recoveryRequests.delete(runId);
+      this.commit(false);
+    }
+  }
+
   togglePause(): Promise<void> {
     const action = this.state.projection?.status === "paused" ? "resume" : "pause";
-    return this.sendCommand(
+    return this.sendRecoveryCommand(
       { action },
       action === "pause" ? tr("已暂停新任务派发") : tr("已恢复任务编排调度"),
     );
@@ -1350,7 +1372,7 @@ export class Workbench {
   }
 
   retryWorkflow(): Promise<void> {
-    return this.sendCommand({ action: "retry_workflow" }, tr("已从断点重新启动工作流"));
+    return this.sendRecoveryCommand({ action: "retry_workflow" }, tr("已请求从断点继续执行"));
   }
 
   requestRevision(feedback: string): Promise<void> {
@@ -1386,14 +1408,14 @@ export class Workbench {
     const projection = this.state.projection;
     const taskId = this.bannerTaskId();
     if (!taskId || !projection || projection.run_id !== this.state.runId) return;
-    await this.sendCommand(
+    await this.sendRecoveryCommand(
       {
         action: "retry_task",
         task_id: taskId,
         hint: "",
         expected_state_revision: projection.state_revision,
       },
-      tr("已将任务 {taskId} 重置为就绪 (READY)", { taskId }),
+      tr("已提交 {taskId} 的重试请求", { taskId }),
       projection.run_id,
     );
   }
@@ -1414,7 +1436,7 @@ export class Workbench {
       placeholder: tr("输入要注入的人工提示，例如需修复的边界或重试思路。"),
       requireNonEmpty: true,
       onConfirm: (hint) =>
-        this.sendCommand(
+        this.sendRecoveryCommand(
           {
             action: "retry_task",
             task_id: taskId,

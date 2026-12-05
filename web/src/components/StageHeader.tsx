@@ -34,6 +34,7 @@ export function StageHeader({ workbench, state, onReplay }: {
   const t = useT();
   const projection = state.projection;
   const runMeta = projection ? statusMeta(projection.status) : null;
+  const budgetHold = projection?.hitl_banner?.kind === "budget_exhausted";
   const connection = workbench.connectionText();
   const progress = projection?.progress;
   const paused = projection?.status === "paused";
@@ -50,7 +51,8 @@ export function StageHeader({ workbench, state, onReplay }: {
             {projection?.title || t("Ariadne 研发编排控制台")}
           </h1>
           <span className="badge" data-variant={runMeta?.variant || "muted"} id="run-kicker">
-            {runMeta ? `${runMeta.glyph} ${runMeta.label}` : t("准备就绪")}
+            {budgetHold ? `◷ ${t("预算暂停")}`
+              : runMeta ? `${runMeta.glyph} ${runMeta.label}` : t("准备就绪")}
           </span>
           {hasFailedDeliveryCriteria && (
             <Badge variant="bad" id="run-delivery-outcome">{t("✕ 交付未通过")}</Badge>
@@ -103,6 +105,7 @@ export function StageHeader({ workbench, state, onReplay }: {
             className={paused ? "btn btn-primary" : "btn btn-danger"}
             id="btn-toggle-pause"
             hidden={!showPause}
+            disabled={workbench.recoveryPending()}
             onClick={() => void workbench.togglePause()}
           >
             {paused ? t("恢复运行") : t("暂停调度")}

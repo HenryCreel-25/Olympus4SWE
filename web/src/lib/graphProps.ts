@@ -1,6 +1,7 @@
 import type { RunProjection } from "../api/types";
 import type { DagGraphProps, DagPill, DagTone } from "../graph/types";
 import { tr } from "../i18n/translate";
+import { taskDispatchStates } from "./taskDispatch";
 import {
   LIVE_TASK_STATUSES,
   retryMessage,
@@ -19,6 +20,7 @@ export function dagGraphProps(
   const nodes = projection.dag.nodes || [];
   const edges = projection.dag.edges || [];
   const displayStatus = new Map(nodes.map((node) => [node.task_id, taskDisplayStatus(node, projection)]));
+  const dispatchStates = taskDispatchStates(projection);
   return {
     runId: projection.run_id,
     selectedId,
@@ -29,6 +31,7 @@ export function dagGraphProps(
       const status = displayStatus.get(node.task_id) || "waiting";
       const meta = statusMeta(status, node.accepted_risk_reason);
       const dependencyBlocked = Boolean(node.blocked_by?.length);
+      const dispatch = dispatchStates.get(node.task_id);
       const retrying = Boolean(node.provider_retry);
       const live = status === "running" ? node.live_progress : null;
       const recent = live?.recent_tools.at(-1);
@@ -39,11 +42,13 @@ export function dagGraphProps(
         ? retryNextStep()
         : dependencyBlocked
           ? tr("依赖受阻")
-          : `${meta.glyph} ${meta.label}`;
+          : `${meta.glyph} ${dispatch ? tr(dispatch.label) : meta.label}`;
       const tone: DagTone = retrying
         ? "warn"
         : dependencyBlocked
           ? "bad"
+          : dispatch?.kind === "budget" || dispatch?.kind === "paused"
+            ? "warn"
           : status === "planned"
             ? "planned"
             : meta.variant;

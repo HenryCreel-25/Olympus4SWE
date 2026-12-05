@@ -22,6 +22,7 @@ from olympus.core.contracts import (
     ApprovalDecision,
     ApprovalRecord,
     ApprovalTarget,
+    BudgetPolicy,
     CheckKind,
     DeliveryCheck,
     DesignSpec,
@@ -96,6 +97,88 @@ def browser():
             yield launched
         finally:
             launched.close()
+
+
+def test_execution_dispatch_states_and_retry_preserve_accepted_tasks(workbench, browser):
+    store, run_id, url = workbench
+    plan = store.get_run(run_id)["plan"]
+    store.save_plan(run_id, plan.model_copy(update={"tasks": [
+        task.model_copy(update={"status": TaskStatus.READY}) if task.task_id == "T05" else task
+        for task in plan.tasks
+    ]}))
+    page = browser.new_page()
+    expect = playwright.expect
+    page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+    dag = page.locator("#dag-graph")
+    expect(dag.locator('[data-task-id="T05"]')).to_contain_text("就绪待派发")
+    expect(dag.locator('[data-task-id="T07"]')).to_contain_text("等待前置验收")
+    expect(dag.locator('[data-task-id="T06"]')).to_contain_text("依赖受阻")
+    expect(dag.locator('[data-task-id="T03-R1"]')).to_have_attribute("data-status", "blocked")
+    summary = page.get_by_role("group", name="任务调度摘要")
+    expect(summary.get_by_text("失败或阻断任务", exact=True).locator("..")).to_have_text(
+        "失败或阻断任务1"
+    )
+
+    dag.locator('[data-task-id="T07"]').click()
+    expect(page.locator("#dock-title")).to_contain_text("T07")
+    expect(page.get_by_text("当前等待验收", exact=True).locator("..")).to_contain_text("T05")
+    page.get_by_role("button", name="查看任务检查日志").click()
+    expect(page.locator("#dock-title")).to_contain_text("T03-R1")
+    expect(page.get_by_role("tab", name="产物与审查")).to_have_attribute("aria-selected", "true")
+    expect(page.locator("#dock-body [data-task-check-log]").first).to_be_focused()
+
+    held = []
+    page.route(f"{url}/api/runs/{run_id}/command", lambda route: held.append(route))
+    retry = page.get_by_role("button", name="重试任务", exact=True)
+    with page.expect_request(lambda request: request.method == "POST"
+                             and request.url.endswith("/command")) as request:
+        retry.click()
+    assert request.value.post_data_json["task_id"] == "T03-R1"
+    expect(retry).to_be_disabled()
+    with page.expect_response(lambda response: response.request.method == "POST"
+                              and response.url.endswith("/command")) as response:
+        held[0].continue_()
+    assert response.value.ok, response.value.text()
+    names = {task.task_id: task for task in store.get_run(run_id)["plan"].tasks}
+    assert names["T01"].status == TaskStatus.ACCEPTED and names["T01"].attempt == 1
+    assert names["T03-R1"].status == TaskStatus.READY
+    expect(dag.locator('[data-task-id="T06"]')).to_contain_text("等待前置验收")
+
+
+def test_execution_budget_pause_opens_usage_instead_of_retry(workbench, browser):
+    store, demo_id, url = workbench
+    spec = store.get_run(demo_id)["spec"]
+    run_id = store.create_run(title="预算暂停", budget_policy=BudgetPolicy(max_llm_calls=1))
+    plan = TaskPlan(
+        spec_id=spec.spec_id, spec_hash=spec.content_hash,
+        tasks=[TaskNode(task_id="T01", title="实现入口", objective="验证调度暂停",
+                        write_scope=["entry.py"], acceptance_checks=[
+                            AcceptanceCheck(id="smoke", kind=CheckKind.COMMAND,
+                                            description="检查入口", command="python -c 'pass'"),
+                        ])],
+    )
+    store.save_spec(run_id, spec)
+    store.save_plan(run_id, plan)
+    for target, artifact_id, fingerprint in (
+        (ApprovalTarget.GOAL_SPEC, spec.spec_id, spec.content_hash),
+        (ApprovalTarget.TASK_PLAN, plan.plan_id, plan.content_hash),
+    ):
+        store.record_approval(ApprovalRecord(
+            run_id=run_id, target=target, target_id=artifact_id, target_hash=fingerprint,
+            approver="fixture", decision=ApprovalDecision.APPROVED,
+        ))
+    store.reserve_llm_call(run_id, actor="fixture", purpose="budget-check")
+    store.settle_llm_call(run_id, actor="fixture", input_tokens=5, output_tokens=3)
+    store.set_run_status(run_id, RunStatus.AWAITING_HUMAN)
+    page = browser.new_page()
+    expect = playwright.expect
+    page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+    expect(page.locator("#run-kicker")).to_contain_text("预算暂停")
+    expect(page.locator('#dag-graph [data-task-id="T01"]')).to_contain_text("预算暂停")
+    expect(page.get_by_role("button", name="从断点重试")).to_be_hidden()
+    page.get_by_role("button", name="查看预算用量").click()
+    expect(page.locator("#view-waterfall")).to_be_visible()
+    expect(page.get_by_text("模型用量", exact=True)).to_be_visible()
 
 
 def test_spec_version_history_matches_prior_saves_and_exports_at_the_cursor(workbench, browser):

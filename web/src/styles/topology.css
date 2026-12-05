@@ -13,6 +13,11 @@
   margin: var(--space-3);
 }
 
+.dag-dispatch {
+  margin-block-end: var(--space-3);
+  flex-wrap: wrap;
+}
+
 .dag-legend {
   display: flex;
   align-items: center;
