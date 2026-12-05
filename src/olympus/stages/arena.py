@@ -29,6 +29,7 @@ import subprocess
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -525,6 +526,97 @@ def _is_cancelled_stop_reason(stop_reason: str) -> bool:
     return any(token in normalized for token in ("cancel", "interrupt", "abort"))
 
 
+_FATAL_VERIFICATION_OUTPUT_RE = re.compile(
+    r"(?:^|\n)\s*(?:SyntaxError|IndentationError|TabError)(?:\s*:|\s*$)"
+    r"|Failed to import test module:"
+    r"|unittest\.loader\._FailedTest"
+    r"|ERROR collecting "
+)
+_UNITTEST_LOADER_IMPORT_ERR_RE = re.compile(
+    r"unittest[\\/](?:main|loader)\.py.*?(?:ImportError|ModuleNotFoundError)\s*:",
+    re.DOTALL,
+)
+
+
+@dataclass(frozen=True)
+class _CommandOutcome:
+    command: str
+    exit_code: int | None
+    fatal: bool
+
+
+def _is_fatal_verification_exit_code(code: int | None) -> bool:
+    """Return True for syntax/collection/usage/crash/timeout/rejection verification codes."""
+    return code is None or code < 0 or code in (2, 3, 4, 126, 127)
+
+
+def _is_fatal_command_outcome(code: int | None, output: str) -> bool:
+    """Return True when a command failed with a fatal exit code or syntax/import load crash."""
+    if code == 0:
+        return False
+    if _is_fatal_verification_exit_code(code):
+        return True
+    if _FATAL_VERIFICATION_OUTPUT_RE.search(output):
+        return True
+    return bool(
+        "Ran " not in output and _UNITTEST_LOADER_IMPORT_ERR_RE.search(output)
+    )
+
+
+def _degraded_graft_regressed(
+    winner_outcomes: Sequence[_CommandOutcome],
+    graft_outcomes: Sequence[_CommandOutcome],
+) -> str | None:
+    """Return a regression reason if any rubric command regressed under degraded verification."""
+    if len(winner_outcomes) != len(graft_outcomes):
+        return (
+            "verification command count mismatch "
+            f"(winner={len(winner_outcomes)}, graft={len(graft_outcomes)})"
+        )
+    for w_out, g_out in zip(winner_outcomes, graft_outcomes, strict=True):
+        if w_out.exit_code == 0 and g_out.exit_code != 0:
+            return (
+                f"command `{g_out.command}` regressed from pass (exit=0) "
+                f"to failure (exit={g_out.exit_code})"
+            )
+        if not w_out.fatal and g_out.fatal:
+            return (
+                f"command `{g_out.command}` introduced fatal error "
+                f"(winner exit={w_out.exit_code}, graft exit={g_out.exit_code})"
+            )
+    return None
+
+
+def _parse_arena_model_json[T: BaseModel](raw_content: str, model_cls: type[T]) -> T:
+    """Parse ``model_cls`` from model text, recovering a top-level object after stray arrays."""
+    try:
+        return parse_model_json(raw_content, model_cls)
+    except (json.JSONDecodeError, ValidationError) as primary_exc:
+        decoder = json.JSONDecoder()
+        candidates: list[str] = []
+        idx = 0
+        length = len(raw_content)
+        while idx < length:
+            ch = raw_content[idx]
+            if ch in ("{", "["):
+                try:
+                    obj, end = decoder.raw_decode(raw_content, idx)
+                except json.JSONDecodeError:
+                    idx += 1
+                    continue
+                if isinstance(obj, dict):
+                    candidates.append(raw_content[idx:end])
+                idx = max(end, idx + 1)
+                continue
+            idx += 1
+        for candidate_json in reversed(candidates):
+            try:
+                return parse_model_json(candidate_json, model_cls)
+            except (json.JSONDecodeError, ValidationError):
+                continue
+        raise primary_exc
+
+
 def _planned_sandbox_handle(
     repo_root: Path,
     *,
@@ -998,7 +1090,7 @@ class ArenaStage:
                     f"{outcome.stop_reason}"
                 )
             try:
-                candidate = parse_model_json(outcome.final_content, model_cls)
+                candidate = _parse_arena_model_json(outcome.final_content, model_cls)
             except (json.JSONDecodeError, ValidationError) as exc:
                 if retries_used < max_retries:
                     retries_used += 1
@@ -1111,17 +1203,22 @@ class ArenaStage:
         commands: Sequence[str],
         timeout_s: int,
         node_name: str,
-    ) -> tuple[bool, int | None, str]:
+    ) -> tuple[bool, int | None, str, list[_CommandOutcome]]:
         """Run rubric verification commands using CraftStage's sandboxed read-only primitives."""
         if not commands:
-            return False, None, "No verification commands configured."
+            return False, None, "No verification commands configured.", []
         excerpts: list[str] = []
+        outcomes: list[_CommandOutcome] = []
         first_fail_code: int | None = None
+        has_fatal_failure = False
+        first_fatal_code: int | None = None
         all_passed = True
         for raw_cmd in commands:
             cmd_issue = _validate_substantive_command(raw_cmd)
             if cmd_issue is not None:
                 all_passed = False
+                has_fatal_failure = True
+                outcomes.append(_CommandOutcome(command=raw_cmd, exit_code=None, fatal=True))
                 excerpts.append(f"[{raw_cmd}] rejected: {cmd_issue}")
                 continue
             argv, argv_issue = _parse_sandboxed_repro_argv(
@@ -1131,6 +1228,8 @@ class ArenaStage:
             )
             if argv_issue is not None or argv is None:
                 all_passed = False
+                has_fatal_failure = True
+                outcomes.append(_CommandOutcome(command=raw_cmd, exit_code=None, fatal=True))
                 excerpts.append(f"[{raw_cmd}] rejected: {argv_issue}")
                 continue
             if self._run_command is _run_sandbox_command:
@@ -1141,6 +1240,7 @@ class ArenaStage:
                         timeout_s=timeout_s,
                         host_root=self.workspace_root,
                         require_fs_isolation=not self._allow_unsandboxed_repro,
+                        trim=False,
                     )
                 except _SandboxIsolationUnavailableError as exc:
                     raise CraftPause(
@@ -1155,13 +1255,24 @@ class ArenaStage:
                     cwd=handle.workspace_path,
                     timeout_s=timeout_s,
                 )
+            is_fatal = _is_fatal_command_outcome(code, output)
+            outcomes.append(_CommandOutcome(command=raw_cmd, exit_code=code, fatal=is_fatal))
             if code != 0:
                 all_passed = False
                 if first_fail_code is None:
                     first_fail_code = code
+                if is_fatal:
+                    if not has_fatal_failure:
+                        first_fatal_code = code
+                    has_fatal_failure = True
             excerpts.append(f"[{raw_cmd}] exit={code}\n{output}")
-        exit_code = 0 if all_passed else first_fail_code
-        return all_passed, exit_code, _trim_output("\n\n".join(excerpts))
+        if all_passed:
+            exit_code: int | None = 0
+        elif has_fatal_failure:
+            exit_code = first_fatal_code
+        else:
+            exit_code = first_fail_code
+        return all_passed, exit_code, _trim_output("\n\n".join(excerpts)), outcomes
 
     # ------------------------------------------------------------------ rubric synthesis
 
@@ -1231,7 +1342,8 @@ class ArenaStage:
             "and NO inline code flags (`-c`, `-e`, `--eval`). Every `.py` test path in "
             "verification_plan MUST already exist in the repository (pick fast, relevant "
             "existing tests from the repository test list to guard against regressions) "
-            "unless that exact file is listed in write_scope.",
+            "unless that exact file is listed in write_scope. Start your response directly "
+            "with `{` and end with `}` (no prose, no markdown fences, and no JSON arrays).",
             skill_refs,
         )
         user_prompt = (
@@ -1346,7 +1458,7 @@ class ArenaStage:
         max_steps: int | None,
         verify_timeout_s: int,
         handle_group: _RaceHandleGroup | None = None,
-    ) -> tuple[ArenaCandidateResult, str]:
+    ) -> tuple[ArenaCandidateResult, str, list[_CommandOutcome]]:
         remapped_input = _remap_host_workspace_paths(
             raw_input, self.workspace_root, handle.workspace_path
         )
@@ -1379,7 +1491,9 @@ class ArenaStage:
             "exception/warning contract, and edge case in the Goal. Write and run thorough "
             "self-verification checks inside your worktree (deleting any ad-hoc scratch test "
             "scripts outside the repository test suite before finishing), run the verification "
-            "commands below to confirm zero regressions, and leave zero temporary artifacts."
+            "commands below to confirm zero regressions, and leave zero temporary artifacts. "
+            "Once your implementation and checks are complete, stop calling tools immediately "
+            "and return a concise plain-text summary (never run repeated echo/status commands)."
             f"{worktree_boundary}",
             skill_refs,
         )
@@ -1405,6 +1519,7 @@ class ArenaStage:
         _, driver_spec = self._resolve_role_driver_spec(candidate_role)
         cleanup_scope: Sequence[str] | None = rubric.write_scope if strict_scope else None
         diff_text = ""
+        command_outcomes: list[_CommandOutcome] = []
         try:
             if handle_group is not None and handle_group.aborted:
                 raise TurnCancelledError("Arena race aborted before candidate turn started.")
@@ -1512,7 +1627,7 @@ class ArenaStage:
                         raise TurnCancelledError(
                             "Arena race aborted before candidate verification started."
                         )
-                    verified, exit_code, excerpt = self._verify_candidate_sandbox(
+                    verified, exit_code, excerpt, command_outcomes = self._verify_candidate_sandbox(
                         handle=handle,
                         commands=rubric.verification_plan,
                         timeout_s=verify_timeout_s,
@@ -1645,7 +1760,7 @@ class ArenaStage:
                 "error": result.error,
             },
         )
-        return result, diff_text
+        return result, diff_text, command_outcomes
 
     # ------------------------------------------------------------------ judge & graft
 
@@ -1662,6 +1777,7 @@ class ArenaStage:
         skill_refs: Sequence[str],
         max_steps: int | None,
         max_graft_items: int,
+        verification_degraded: bool = False,
     ) -> ArenaVerdict:
         criteria_ids = [item.criterion_id for item in rubric.criteria]
         candidate_ids = [item.candidate_id for item in candidates]
@@ -1705,6 +1821,22 @@ class ArenaStage:
             if identical_eligible
             else ""
         )
+        degraded_note = (
+            "IMPORTANT: None of the candidates exited 0 on the pre-generated rubric "
+            "verification_plan commands, so all DiffGate-passing candidates with substantive "
+            "diffs are eligible for blind selection. Inspect each candidate's real diff and "
+            "verification_excerpt carefully, choose the candidate closest to full spec "
+            "correctness, and propose concrete graft_items if a non-winning candidate fixes "
+            "bugs or edge cases present in the winner.\n\n"
+            if verification_degraded
+            else ""
+        )
+        winner_eligibility_rule = (
+            "select one eligible winner (must have passed DiffGate and produced real changes)"
+            if verification_degraded
+            else "select one eligible winner (must have passed DiffGate, produced real "
+            "changes, and passed verification)"
+        )
         system_prompt = _compose_system_prompt(
             "You are Athena (Independent Cold-Start Blind Arena Judge). You have ZERO builder "
             "conversation history, and candidate models, roles, and strategy hints are withheld "
@@ -1714,22 +1846,29 @@ class ArenaStage:
             "default, return type, warning/exception contract, and edge case in the Goal; "
             "prioritize functional spec completeness and edge-case correctness over superficial "
             "brevity. Score every candidate objectively from 0.0 to 10.0 on every rubric "
-            "criterion, select one eligible winner (must have passed DiffGate, produced real "
-            f"changes, and passed verification), and specify up to {max_graft_items} concrete "
+            f"criterion, {winner_eligibility_rule}, and specify up to {max_graft_items} concrete "
             "graft_items from non-winning candidates (with non-empty diffs) whenever a "
             "non-winner concretely satisfies a spec requirement or edge case that the winner "
-            "missed (otherwise leave graft_items empty). Return ONLY valid ArenaVerdict JSON.",
+            "missed (otherwise leave graft_items empty). Start your response directly with `{` "
+            "and end with `}` (no prose, no markdown fences, and no JSON arrays). Return ONLY "
+            "valid ArenaVerdict JSON.",
             skill_refs,
         )
         rubric_json = json.dumps(rubric.model_dump(mode="json"), ensure_ascii=False, indent=2)
+        eligible_label = (
+            "Eligible winner_id choices (completed, non-empty diff, DiffGate passed; "
+            "rubric verification_plan degraded)"
+            if verification_degraded
+            else "Eligible winner_id choices (completed, non-empty diff, DiffGate passed, "
+            "verification passed)"
+        )
         user_prompt = (
             f"Goal:\n{raw_input}\n\n"
             f"ArenaRubric:\n{rubric_json}\n\n"
             f"Required candidate IDs in `scores`: {json.dumps(candidate_ids)}\n"
             f"Required criterion IDs per candidate: {json.dumps(criteria_ids)}\n"
-            f"Eligible winner_id choices (completed, non-empty diff, DiffGate passed, "
-            f"verification passed): {json.dumps(list(eligible_ids))}\n\n"
-            f"{consensus_note}"
+            f"{eligible_label}: {json.dumps(list(eligible_ids))}\n\n"
+            f"{degraded_note}{consensus_note}"
             + "\n\n".join(dossier_parts)
             + "\n\nReturn JSON matching schema:\n"
             + json.dumps(ArenaVerdict.model_json_schema(), ensure_ascii=False)
@@ -1837,7 +1976,9 @@ class ArenaStage:
         max_steps: int | None,
         verify_timeout_s: int,
         max_graft_items: int,
-    ) -> tuple[str, list[str], list[ArenaGraftItem]]:
+        verification_degraded: bool = False,
+        winner_outcomes: Sequence[_CommandOutcome] = (),
+    ) -> tuple[str, list[str], list[ArenaGraftItem], bool]:
         if len(verdict.graft_items) > max_graft_items:
             raise CraftPause(
                 node_name,
@@ -1862,9 +2003,11 @@ class ArenaStage:
                     "diff_bytes": len(diff.encode("utf-8")),
                 },
             )
-            return diff, changed, []
+            return diff, changed, [], verification_degraded
 
-        def _fallback_to_winner(reason: str) -> tuple[str, list[str], list[ArenaGraftItem]]:
+        def _fallback_to_winner(
+            reason: str,
+        ) -> tuple[str, list[str], list[ArenaGraftItem], bool]:
             pristine_diff = capture_sandbox_diff(craft_handle, craft_baseline)
             pristine_changed = collect_sandbox_changes(craft_handle, craft_baseline)
             self._append_event(
@@ -1881,7 +2024,7 @@ class ArenaStage:
                     "diff_bytes": len(pristine_diff.encode("utf-8")),
                 },
             )
-            return pristine_diff, pristine_changed, []
+            return pristine_diff, pristine_changed, [], verification_degraded
 
         # Run graft in an isolated staging worktree initialized from the winner so any error,
         # cancellation, DiffGate violation, or verification regression leaves craft_handle intact.
@@ -2088,17 +2231,29 @@ class ArenaStage:
                 route="blocked",
                 pause_kind="blocked",
             )
-        verified, exit_code, excerpt = self._verify_candidate_sandbox(
+        verified, exit_code, excerpt, graft_outcomes = self._verify_candidate_sandbox(
             handle=graft_handle,
             commands=rubric.verification_plan,
             timeout_s=verify_timeout_s,
             node_name=node_name,
         )
-        if not verified or exit_code != 0:
+        graft_still_degraded = verification_degraded
+        if verified and exit_code == 0:
+            graft_still_degraded = False
+        elif not verification_degraded:
             return _fallback_to_winner(
                 f"Arena graft failed verification (exit={exit_code}); "
                 f"winner craft sandbox preserved untouched.\n{excerpt}"
             )
+        else:
+            # In degraded-verification mode, compare per-command outcomes and reject grafts that
+            # regress any passing check or introduce a fatal syntax/import/collection error.
+            regression = _degraded_graft_regressed(winner_outcomes, graft_outcomes)
+            if regression is not None:
+                return _fallback_to_winner(
+                    f"Arena graft regressed degraded verification ({regression}); "
+                    f"winner craft sandbox preserved untouched.\n{excerpt}"
+                )
         clean_ephemeral_artifacts(graft_handle, graft_baseline, write_scope=cleanup_scope)
         post_gate = run_diff_gate(
             graft_handle,
@@ -2160,9 +2315,10 @@ class ArenaStage:
                 "graft_items": [item.model_dump(mode="json") for item in active_grafts],
                 "changed_paths": changed,
                 "diff_bytes": len(grafted_diff.encode("utf-8")),
+                "verification_degraded": graft_still_degraded,
             },
         )
-        return grafted_diff, changed, active_grafts
+        return grafted_diff, changed, active_grafts, graft_still_degraded
 
     # ------------------------------------------------------------------ main composite primitive
 
@@ -2297,6 +2453,7 @@ class ArenaStage:
         cleanup_errors: list[str] = []
         candidate_results: dict[str, ArenaCandidateResult] = {}
         candidate_diffs: dict[str, str] = {}
+        candidate_outcomes: dict[str, list[_CommandOutcome]] = {}
         sandbox_source_root = self.workspace_root
 
         try:
@@ -2353,7 +2510,10 @@ class ArenaStage:
             handle_group = _RaceHandleGroup(self.on_driver_handle)
             pool = ThreadPoolExecutor(max_workers=num_candidates)
             future_to_cid: dict[
-                concurrent.futures.Future[tuple[ArenaCandidateResult, str]], str
+                concurrent.futures.Future[
+                    tuple[ArenaCandidateResult, str, list[_CommandOutcome]]
+                ],
+                str,
             ] = {}
             try:
                 try:
@@ -2380,9 +2540,10 @@ class ArenaStage:
                         future_to_cid[future] = cid
                     for future in as_completed(future_to_cid):
                         cid = future_to_cid[future]
-                        res, diff_text = future.result()
+                        res, diff_text, cmd_outcomes = future.result()
                         candidate_results[cid] = res
                         candidate_diffs[cid] = diff_text
+                        candidate_outcomes[cid] = cmd_outcomes
                 except BaseException as exc:
                     handle_group.abort(f"arena_race_aborted:{type(exc).__name__}")
                     for pending in future_to_cid:
@@ -2392,7 +2553,7 @@ class ArenaStage:
                 pool.shutdown(wait=True, cancel_futures=True)
 
             ordered_results = [candidate_results[cid] for cid, *_ in candidate_slots]
-            eligible_ids = [
+            verified_eligible_ids = [
                 cand.candidate_id
                 for cand in ordered_results
                 if cand.status == "completed"
@@ -2401,6 +2562,20 @@ class ArenaStage:
                 and cand.verification_exit_code == 0
                 and bool(cand.changed_paths)
             ]
+            verification_degraded = False
+            if verified_eligible_ids:
+                eligible_ids = verified_eligible_ids
+            elif not strict_scope:
+                eligible_ids = [
+                    cand.candidate_id
+                    for cand in ordered_results
+                    if cand.status == "completed"
+                    and cand.diff_gate_passed
+                    and bool(cand.changed_paths)
+                ]
+                verification_degraded = bool(eligible_ids)
+            else:
+                eligible_ids = []
             if not eligible_ids:
                 details = "; ".join(
                     f"{cand.candidate_id}={cand.status} "
@@ -2428,6 +2603,7 @@ class ArenaStage:
                 skill_refs=skill_refs,
                 max_steps=effective_max_steps,
                 max_graft_items=max_graft_items,
+                verification_degraded=verification_degraded,
             )
 
             winner_slot = next(
@@ -2498,27 +2674,31 @@ class ArenaStage:
                         remove_sandbox(craft_handle, strict=False)
                 raise
 
-            final_diff, final_changed, applied_grafts = self._apply_graft_turn(
-                run_id=run_id,
-                node_name=node_name,
-                raw_input=raw_input,
-                constraints=constraints,
-                rubric=rubric,
-                sketch=sketch,
-                verdict=verdict,
-                winner_handle=winner_handle,
-                winner_baseline=winner_baseline,
-                craft_handle=craft_handle,
-                craft_baseline=craft_baseline,
-                candidate_diffs=candidate_diffs,
-                created_handles=created_handles,
-                resolved_base_sha=resolved_base_sha,
-                sandbox_source_root=sandbox_source_root,
-                skill_refs=skill_refs,
-                strict_scope=strict_scope,
-                max_steps=effective_max_steps,
-                verify_timeout_s=verify_timeout_s,
-                max_graft_items=max_graft_items,
+            final_diff, final_changed, applied_grafts, final_verification_degraded = (
+                self._apply_graft_turn(
+                    run_id=run_id,
+                    node_name=node_name,
+                    raw_input=raw_input,
+                    constraints=constraints,
+                    rubric=rubric,
+                    sketch=sketch,
+                    verdict=verdict,
+                    winner_handle=winner_handle,
+                    winner_baseline=winner_baseline,
+                    craft_handle=craft_handle,
+                    craft_baseline=craft_baseline,
+                    candidate_diffs=candidate_diffs,
+                    created_handles=created_handles,
+                    resolved_base_sha=resolved_base_sha,
+                    sandbox_source_root=sandbox_source_root,
+                    skill_refs=skill_refs,
+                    strict_scope=strict_scope,
+                    max_steps=effective_max_steps,
+                    verify_timeout_s=verify_timeout_s,
+                    max_graft_items=max_graft_items,
+                    verification_degraded=verification_degraded,
+                    winner_outcomes=candidate_outcomes.get(verdict.winner_id, ()),
+                )
             )
             if not strict_scope:
                 final_scope = _effective_promoted_write_scope(
@@ -2564,7 +2744,13 @@ class ArenaStage:
         dumped_rubric = rubric.model_dump(mode="json")
         dumped_candidates = [cand.model_dump(mode="json") for cand in finalized_candidates]
         dumped_verdict = verdict.model_dump(mode="json")
-        dumped_sketch = sketch.model_dump(mode="json")
+        # When verification_degraded remains True under strict_scope=False (no candidate nor graft
+        # exited 0 on the LLM-generated rubric check), omit architect_sketch so downstream
+        # verify_surface (require_commands=False) validates DiffGate + workspace_diff and promotes
+        # the blind-judged winner instead of discarding all work behind a hard gate.
+        dumped_sketch: dict[str, Any] | None = (
+            None if final_verification_degraded else sketch.model_dump(mode="json")
+        )
 
         (arena_dir / "candidates.json").write_text(
             json.dumps(dumped_candidates, ensure_ascii=False, indent=2),
@@ -2586,6 +2772,7 @@ class ArenaStage:
                     "verdict": dumped_verdict,
                     "applied_grafts": [item.model_dump(mode="json") for item in applied_grafts],
                     "changed_paths": final_changed,
+                    "verification_degraded": final_verification_degraded,
                 },
                 ensure_ascii=False,
                 indent=2,
