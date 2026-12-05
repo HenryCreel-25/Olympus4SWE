@@ -16,10 +16,13 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import fnmatch
 import glob
 import hashlib
 import json
 import os
+import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -89,16 +92,51 @@ from olympus.stages.craft import (
 )
 from olympus.tools.aci import WorkspacePolicy, WorkspaceToolkit
 
-_MAX_CANDIDATE_DIFF_CHARS = 10_000
-_MAX_GRAFT_DIFF_CHARS = 8_000
+_MAX_CANDIDATE_DIFF_CHARS = 40_000
+_MAX_GRAFT_DIFF_CHARS = 24_000
+_RUBRIC_MAX_STEPS_WITHOUT_EVIDENCE = 4
+_RUBRIC_MAX_STEPS_WITH_EVIDENCE = 2
+_VERIFICATION_FLAG_VALUE_ARGS = frozenset(
+    {
+        "-k",
+        "-m",
+        "-o",
+        "-p",
+        "-c",
+        "-W",
+        "-n",
+        "--rootdir",
+        "--confcutdir",
+        "--basetemp",
+        "--maxfail",
+        "--junitxml",
+        "--override-ini",
+        "--log-level",
+    }
+)
+_UNITTEST_DISCOVER_FLAG_VALUE_ARGS = frozenset(
+    {
+        "-s",
+        "-t",
+        "-p",
+        "--start-directory",
+        "--top-level-directory",
+        "--pattern",
+    }
+)
 
 _DEFAULT_STRATEGY_HINTS: tuple[str, ...] = (
-    "Minimal surgical solution: prioritize simplicity, minimal diff footprint, "
-    "direct edits, and zero unnecessary abstractions.",
+    "Direct spec-faithful implementation: match every documented public interface, "
+    "parameter default, return type, warning/exception contract, and codebase convention "
+    "cleanly and minimally; write and run targeted verification checks covering every "
+    "documented API behavior before cleaning up temporary scratch scripts.",
+    "Edge-case & adversarial self-test hardening: independently analyze tricky corner cases "
+    "(empty/missing/NaN/nested inputs, warning messages, reproducibility, backwards "
+    "compatibility, and multi-module interactions), implement defensively around every "
+    "documented invariant, and run comprehensive verification checks before cleaning up "
+    "temporary scratch scripts.",
     "Clean structural decomposition: prioritize crisp module boundaries, clear "
-    "invariants, readability, and long-term maintainability.",
-    "Edge-case & robustness hardening: prioritize explicit failure handling, "
-    "defensive boundary contracts, and thorough test coverage.",
+    "invariants, readability, and long-term maintainability with thorough verification.",
     "Performance & ergonomics focus: prioritize low overhead, clean ergonomics, "
     "and cohesive data flow.",
 )
@@ -127,6 +165,44 @@ def _worktree_boundary_instruction(worktree_path: Path, host_root: Path) -> str:
         f" Active isolated git worktree: `{worktree_path}`. Perform ALL file edits "
         "and test commands inside this worktree; NEVER modify files under the host checkout "
         f"`{host_root}` directly even if the task description mentions its path."
+    )
+
+
+def _remap_host_workspace_paths(text: str, host_root: Path, target_root: Path) -> str:
+    """Rewrite literal host workspace path references to the isolated worktree root."""
+    if not text:
+        return text
+    resolved_host = host_root.resolve()
+    resolved_target = target_root.resolve()
+    if resolved_host == resolved_target:
+        return text
+    target_str = str(target_root).rstrip("/\\") or str(target_root)
+    target_prefixes: list[str] = []
+    for root in (target_root, resolved_target):
+        raw = str(root).rstrip("/\\")
+        if raw and raw not in ("/", "\\") and raw not in target_prefixes:
+            target_prefixes.append(raw)
+    candidates: list[str] = []
+    for root in (host_root, resolved_host):
+        raw = str(root).rstrip("/\\")
+        if raw and raw not in ("/", "\\") and raw not in candidates:
+            candidates.append(raw)
+    if not candidates:
+        return text
+    target_set = set(target_prefixes)
+    all_prefixes = sorted(
+        dict.fromkeys([*target_prefixes, *candidates]),
+        key=len,
+        reverse=True,
+    )
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_.\-/\\])("
+        + "|".join(re.escape(item) for item in all_prefixes)
+        + r")(?=(?:[/\\]|[^A-Za-z0-9_.\-]|$))"
+    )
+    return pattern.sub(
+        lambda match: match.group(0) if match.group(1) in target_set else target_str,
+        text,
     )
 
 
@@ -264,22 +340,169 @@ def _normalize_write_scope(paths: Sequence[str], workspace_root: Path) -> list[s
     return normalized
 
 
+def _normalize_verification_command(raw_cmd: str, workspace_root: Path) -> str:
+    """Convert workspace-prefixed absolute path arguments in a command to repo-relative POSIX."""
+    cleaned = raw_cmd.strip()
+    if not cleaned:
+        return cleaned
+    try:
+        tokens = shlex.split(cleaned)
+    except ValueError:
+        return cleaned
+    if not tokens:
+        return cleaned
+    ws_resolved = workspace_root.resolve()
+    ws_raw = workspace_root
+
+    def _relativize_value(val: str) -> tuple[str, bool]:
+        path_part, sep, suffix = val.partition("::")
+        if not path_part:
+            return val, False
+        cand = Path(path_part)
+        if not cand.is_absolute():
+            return val, False
+        for base in (ws_resolved, ws_raw):
+            resolved_cand = cand.resolve(strict=False)
+            resolved_base = base.resolve(strict=False)
+            if resolved_cand == resolved_base:
+                return f".{sep}{suffix}" if sep else ".", True
+            if resolved_cand.is_relative_to(resolved_base):
+                rel = resolved_cand.relative_to(resolved_base).as_posix()
+                return f"{rel}{sep}{suffix}" if sep else rel, True
+        return val, False
+
+    changed = False
+    new_tokens: list[str] = []
+    for idx, tok in enumerate(tokens):
+        if idx == 0:
+            new_tokens.append(tok)
+            continue
+        if tok.startswith("-") and "=" in tok:
+            flag, eq, val = tok.partition("=")
+            rel_val, did_change = _relativize_value(val)
+            if did_change:
+                changed = True
+                new_tokens.append(f"{flag}{eq}{rel_val}")
+            else:
+                new_tokens.append(tok)
+            continue
+        rel_tok, did_change = _relativize_value(tok)
+        if did_change:
+            changed = True
+            new_tokens.append(rel_tok)
+        else:
+            new_tokens.append(tok)
+    return shlex.join(new_tokens) if changed else cleaned
+
+
+def _missing_verification_targets(
+    argv: Sequence[str],
+    *,
+    workspace_root: Path,
+    write_scope: Sequence[str],
+) -> list[str]:
+    """Return explicit repo-relative .py test targets in ``argv`` absent from disk & write_scope."""
+    normalized_scope = _normalize_write_scope(write_scope, workspace_root)
+
+    def _in_write_scope(rel_path: str) -> bool:
+        for entry in normalized_scope:
+            cleaned = entry.rstrip("/")
+            if not cleaned or cleaned == ".":
+                return True
+            if rel_path == cleaned or rel_path.startswith(f"{cleaned}/"):
+                return True
+            if fnmatch.fnmatchcase(rel_path, entry):
+                return True
+        return False
+
+    is_unittest_discover = "unittest" in argv[:3] and "discover" in argv[:4]
+    flag_value_args = (
+        _VERIFICATION_FLAG_VALUE_ARGS | _UNITTEST_DISCOVER_FLAG_VALUE_ARGS
+        if is_unittest_discover
+        else _VERIFICATION_FLAG_VALUE_ARGS
+    )
+    missing: list[str] = []
+    skip_next = False
+    for tok in argv[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in flag_value_args:
+            skip_next = True
+            continue
+        if tok.startswith("-"):
+            continue
+        file_part = tok.split("::", 1)[0].replace("\\", "/")
+        while file_part.startswith("./") and len(file_part) > 2:
+            file_part = file_part[2:]
+        if not file_part.endswith(".py"):
+            continue
+        if _in_write_scope(file_part):
+            continue
+        target = workspace_root / file_part
+        if not target.exists():
+            missing.append(file_part)
+    return missing
+
+
+def _discover_existing_test_paths(
+    toolkit: WorkspaceToolkit,
+    *,
+    scope_paths: Sequence[str] = (),
+    evidence: EvidenceBrief | None = None,
+    max_files: int = 20,
+) -> list[str]:
+    """Deterministically sample existing repository test files for rubric grounding."""
+    all_files, _ = toolkit.list_relative_files(max_files=5000)
+    test_files: list[str] = []
+    for rel in all_files:
+        norm = rel.replace("\\", "/")
+        parts = norm.split("/")
+        name = parts[-1]
+        if not name.endswith(".py"):
+            continue
+        if name.startswith("test_") or name.endswith("_test.py"):
+            test_files.append(norm)
+    if not test_files:
+        return []
+    hint_tokens: set[str] = set()
+    raw_hints: list[str] = list(scope_paths)
+    if evidence is not None:
+        raw_hints.extend(evidence.candidate_files)
+    for item in raw_hints:
+        for seg in re.split(r"[/\\._-]+", item.lower()):
+            if len(seg) >= 3 and seg not in {"test", "tests", "src", "py"}:
+                hint_tokens.add(seg)
+
+    def _score(path: str) -> tuple[int, int, str]:
+        lower = path.lower()
+        overlap = sum(1 for tok in hint_tokens if tok in lower)
+        return (-overlap, path.count("/"), path)
+
+    test_files.sort(key=_score)
+    return test_files[:max_files]
+
+
 def _filter_allowed_verification_plan(
     commands: Sequence[str],
     *,
     workspace_root: Path,
+    write_scope: Sequence[str] | None = None,
 ) -> list[str]:
-    """Keep sandbox-allowed test/check runner commands when at least one valid command exists.
+    """Normalize and keep sandbox-allowed test/check runner commands when >=1 valid exists.
 
-    If zero commands pass the sandboxed runner allowlist, return the original list untouched so
-    downstream verification still fails closed (inconclusive never passes).
+    If zero commands pass the sandboxed runner allowlist (and optional existing-target check),
+    return the normalized list so downstream verification still fails closed.
     """
+    normalized_all: list[str] = []
     valid: list[str] = []
     seen: set[str] = set()
     for raw in commands:
-        cleaned = raw.strip()
+        cleaned = _normalize_verification_command(raw, workspace_root)
         if not cleaned or cleaned in seen:
             continue
+        seen.add(cleaned)
+        normalized_all.append(cleaned)
         if _validate_substantive_command(cleaned) is not None:
             continue
         argv, issue = _parse_sandboxed_repro_argv(
@@ -287,10 +510,14 @@ def _filter_allowed_verification_plan(
             host_root=workspace_root,
             sandbox_root=workspace_root,
         )
-        if issue is None and argv is not None:
-            seen.add(cleaned)
-            valid.append(cleaned)
-    return valid if valid else [cmd.strip() for cmd in commands if cmd.strip()]
+        if issue is not None or argv is None:
+            continue
+        if write_scope is not None and _missing_verification_targets(
+            argv, workspace_root=workspace_root, write_scope=write_scope
+        ):
+            continue
+        valid.append(cleaned)
+    return valid if valid else normalized_all
 
 
 def _is_cancelled_stop_reason(stop_reason: str) -> bool:
@@ -958,17 +1185,33 @@ class ArenaStage:
                 if isinstance(existing, ArenaRubric)
                 else ArenaRubric.model_validate(existing)
             )
+            updates: dict[str, Any] = {}
             rel_scope = _normalize_write_scope(rubric.write_scope, self.workspace_root)
-            return (
-                rubric.model_copy(update={"write_scope": rel_scope})
-                if rel_scope and rel_scope != rubric.write_scope
-                else rubric
-            )
+            if rel_scope and rel_scope != rubric.write_scope:
+                updates["write_scope"] = rel_scope
+            norm_plan = [
+                _normalize_verification_command(cmd, self.workspace_root)
+                for cmd in rubric.verification_plan
+                if cmd.strip()
+            ]
+            if norm_plan and norm_plan != rubric.verification_plan:
+                updates["verification_plan"] = norm_plan
+            return rubric.model_copy(update=updates) if updates else rubric
 
         toolkit = WorkspaceToolkit(
             self.workspace_root, read_only=True, env_root=self.workspace_root
         )
         inventory = format_workspace_inventory(toolkit, scope_paths=scope_paths)
+        existing_tests = _discover_existing_test_paths(
+            toolkit,
+            scope_paths=scope_paths,
+            evidence=evidence,
+        )
+        tests_block = (
+            "\nExisting repository test files (sample): " + ", ".join(existing_tests)
+            if existing_tests
+            else "\nExisting repository test files (sample): (none detected)"
+        )
         evidence_block = (
             json.dumps(evidence.model_dump(mode="json"), ensure_ascii=False, indent=2)
             if evidence is not None
@@ -978,17 +1221,21 @@ class ArenaStage:
         system_prompt = _compose_system_prompt(
             "You are Athena (Arena Rubric Architect). Produce ONLY valid ArenaRubric JSON "
             "with 3 to 6 distinct weighted criteria, a tight repo-relative write_scope "
-            "(NEVER absolute paths, e.g. ['src/app.py']), and 1 to 3 concrete executable "
-            "verification_plan commands to judge competing candidate implementations. "
-            "Every verification_plan command MUST ONLY invoke an allowlisted test/check "
-            "runner directly (`pytest`, `python -m unittest`, `python -m pytest`, `ruff check`, "
-            "`mypy`, `go test`, `cargo test`, `npm test`, `pnpm test`) with NO shell "
-            "metacharacters (`;`, `&&`, `|`, `>`), NO `git`, NO `py_compile`, and NO inline "
-            "code flags (`-c`, `-e`, `--eval`).",
+            "(NEVER absolute paths like '/testbed/...', e.g. ['src/app.py']), and 1 to 3 "
+            "concrete executable verification_plan commands to judge competing candidate "
+            "implementations. Every verification_plan command MUST ONLY invoke an allowlisted "
+            "test/check runner directly (`pytest`, `python -m unittest`, `python -m pytest`, "
+            "`ruff check`, `mypy`, `go test`, `cargo test`, `npm test`, `pnpm test`) with "
+            "repo-relative paths ONLY (NEVER host absolute paths like '/testbed/...'), "
+            "NO shell metacharacters (`;`, `&&`, `|`, `>`), NO `git`, NO `py_compile`, "
+            "and NO inline code flags (`-c`, `-e`, `--eval`). Every `.py` test path in "
+            "verification_plan MUST already exist in the repository (pick fast, relevant "
+            "existing tests from the repository test list to guard against regressions) "
+            "unless that exact file is listed in write_scope.",
             skill_refs,
         )
         user_prompt = (
-            f"Goal:\n{raw_input}\n\n{inventory}{constraints_block}\n\n"
+            f"Goal:\n{raw_input}\n\n{inventory}{tests_block}{constraints_block}\n\n"
             f"EvidenceBrief:\n{evidence_block}\n\n"
             f"Return JSON matching schema:\n"
             f"{json.dumps(ArenaRubric.model_json_schema(), ensure_ascii=False)}"
@@ -997,11 +1244,15 @@ class ArenaStage:
         def _normalize_rubric(candidate: ArenaRubric) -> ArenaRubric:
             updates: dict[str, Any] = {}
             rel_scope = _normalize_write_scope(candidate.write_scope, self.workspace_root)
+            effective_scope = rel_scope if rel_scope else candidate.write_scope
             if rel_scope and rel_scope != candidate.write_scope:
                 updates["write_scope"] = rel_scope
             filtered_plan = _filter_allowed_verification_plan(
                 candidate.verification_plan,
                 workspace_root=self.workspace_root,
+                write_scope=(
+                    effective_scope if self._run_command is _run_sandbox_command else None
+                ),
             )
             if filtered_plan and filtered_plan != candidate.verification_plan:
                 updates["verification_plan"] = filtered_plan
@@ -1023,7 +1274,31 @@ class ArenaStage:
                 )
                 if argv_issue is not None or argv is None:
                     issues.append(f"verification_plan command {raw_cmd!r} rejected: {argv_issue}")
+                    continue
+                missing_targets = _missing_verification_targets(
+                    argv,
+                    workspace_root=self.workspace_root,
+                    write_scope=candidate.write_scope,
+                )
+                if missing_targets:
+                    sample_hint = (
+                        f" Existing test files: {', '.join(existing_tests[:8])}."
+                        if existing_tests
+                        else ""
+                    )
+                    issues.append(
+                        f"verification_plan command {raw_cmd!r} references non-existent "
+                        f"path(s) {missing_targets} not in write_scope.{sample_hint}"
+                    )
             return issues
+
+        rubric_disable_tools = evidence is not None
+        if rubric_disable_tools:
+            rubric_max_steps: int | None = _RUBRIC_MAX_STEPS_WITH_EVIDENCE
+        elif max_steps is None:
+            rubric_max_steps = _RUBRIC_MAX_STEPS_WITHOUT_EVIDENCE
+        else:
+            rubric_max_steps = min(max_steps, _RUBRIC_MAX_STEPS_WITHOUT_EVIDENCE)
 
         rubric, _ = self._run_structured(
             run_id=run_id,
@@ -1034,15 +1309,16 @@ class ArenaStage:
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             model_cls=ArenaRubric,
-            max_steps=max_steps,
+            max_steps=rubric_max_steps,
             trace_name="rubric",
-            disable_tools=False,
+            disable_tools=rubric_disable_tools,
             max_retries=1,
             validation_header="[RUBRIC VERIFICATION PLAN INVALID]",
             validation_instruction=(
                 "Replace rejected verification_plan commands with concrete allowlisted "
-                "test/check commands (e.g. `pytest`, `python -m unittest`, `ruff check`, "
-                "`mypy`) and return valid ArenaRubric JSON."
+                "repo-relative test/check commands referencing ONLY existing test files "
+                "(or files in write_scope), with NO absolute host paths and NO `python -c`, "
+                "and return valid ArenaRubric JSON."
             ),
             transform=_normalize_rubric,
             validator=_validate_rubric,
@@ -1071,12 +1347,23 @@ class ArenaStage:
         verify_timeout_s: int,
         handle_group: _RaceHandleGroup | None = None,
     ) -> tuple[ArenaCandidateResult, str]:
+        remapped_input = _remap_host_workspace_paths(
+            raw_input, self.workspace_root, handle.workspace_path
+        )
+        remapped_constraints = [
+            _remap_host_workspace_paths(item, self.workspace_root, handle.workspace_path)
+            for item in constraints
+        ]
         evidence_block = (
-            json.dumps(evidence.model_dump(mode="json"), ensure_ascii=False, indent=2)
+            _remap_host_workspace_paths(
+                json.dumps(evidence.model_dump(mode="json"), ensure_ascii=False, indent=2),
+                self.workspace_root,
+                handle.workspace_path,
+            )
             if evidence is not None
             else "(none)"
         )
-        constraints_block = _format_constraints_block(constraints)
+        constraints_block = _format_constraints_block(remapped_constraints)
         scope_policy_note = (
             "strictly within write_scope"
             if strict_scope
@@ -1088,8 +1375,12 @@ class ArenaStage:
         system_prompt = _compose_system_prompt(
             f"You are Hephaestus (Arena Candidate {candidate_id}). Implement a complete, "
             f"self-contained solution inside your isolated git worktree {scope_policy_note}. "
-            "Run the verification commands inside your worktree to confirm green before "
-            f"finishing, and leave zero temporary artifacts.{worktree_boundary}",
+            "Check every documented interface signature, default argument, return format, "
+            "exception/warning contract, and edge case in the Goal. Write and run thorough "
+            "self-verification checks inside your worktree (deleting any ad-hoc scratch test "
+            "scripts outside the repository test suite before finishing), run the verification "
+            "commands below to confirm zero regressions, and leave zero temporary artifacts."
+            f"{worktree_boundary}",
             skill_refs,
         )
         scope_label = (
@@ -1100,11 +1391,11 @@ class ArenaStage:
         # Keep private judge rubric criteria/weights withheld from candidates (t3-pstack arena
         # contract: candidates see only the task, grounding, scope constraints, and checks).
         user_prompt = (
-            f"Goal:\n{raw_input}{constraints_block}\n\n"
+            f"Isolated Worktree Root (ALL reads, edits, and commands MUST stay inside this "
+            f"directory; NEVER edit `{self.workspace_root}`): {handle.workspace_path}\n"
             f"Candidate ID: {candidate_id}\n"
-            f"Isolated Worktree Root (use this directory for all file paths): "
-            f"{handle.workspace_path}\n"
             f"Architectural Strategy Focus: {strategy_hint}\n\n"
+            f"Goal:\n{remapped_input}{constraints_block}\n\n"
             f"EvidenceBrief:\n{evidence_block}\n\n"
             f"{scope_label}: {json.dumps(rubric.write_scope)}\n"
             f"Forbidden globs: {json.dumps(rubric.forbidden_globs)}\n"
@@ -1418,12 +1709,16 @@ class ArenaStage:
             "You are Athena (Independent Cold-Start Blind Arena Judge). You have ZERO builder "
             "conversation history, and candidate models, roles, and strategy hints are withheld "
             "for blind evaluation. Judge strictly from the real diffs, verification results, "
-            "and DiffGate status (ignore candidate IDs and presentation order). Score every "
-            "candidate objectively from 0.0 to 10.0 on every rubric criterion, select one "
-            "eligible winner (must have passed DiffGate, produced real changes, and passed "
-            f"verification), and optionally specify up to {max_graft_items} concrete graft_items "
-            "from non-winning candidates that have a non-empty diff. Return ONLY valid "
-            "ArenaVerdict JSON.",
+            "and DiffGate status (ignore candidate IDs and presentation order). Audit each "
+            "candidate line-by-line against EVERY explicit interface signature, parameter "
+            "default, return type, warning/exception contract, and edge case in the Goal; "
+            "prioritize functional spec completeness and edge-case correctness over superficial "
+            "brevity. Score every candidate objectively from 0.0 to 10.0 on every rubric "
+            "criterion, select one eligible winner (must have passed DiffGate, produced real "
+            f"changes, and passed verification), and specify up to {max_graft_items} concrete "
+            "graft_items from non-winning candidates (with non-empty diffs) whenever a "
+            "non-winner concretely satisfies a spec requirement or edge case that the winner "
+            "missed (otherwise leave graft_items empty). Return ONLY valid ArenaVerdict JSON.",
             skill_refs,
         )
         rubric_json = json.dumps(rubric.model_dump(mode="json"), ensure_ascii=False, indent=2)
@@ -1569,6 +1864,25 @@ class ArenaStage:
             )
             return diff, changed, []
 
+        def _fallback_to_winner(reason: str) -> tuple[str, list[str], list[ArenaGraftItem]]:
+            pristine_diff = capture_sandbox_diff(craft_handle, craft_baseline)
+            pristine_changed = collect_sandbox_changes(craft_handle, craft_baseline)
+            self._append_event(
+                run_id=run_id,
+                event_type="arena.grafted",
+                actor="hephaestus:arena_graft",
+                payload={
+                    "skipped": False,
+                    "fallback_to_winner": True,
+                    "graft_error": _trim_output(reason, 1000),
+                    "winner_id": verdict.winner_id,
+                    "graft_items": [],
+                    "changed_paths": pristine_changed,
+                    "diff_bytes": len(pristine_diff.encode("utf-8")),
+                },
+            )
+            return pristine_diff, pristine_changed, []
+
         # Run graft in an isolated staging worktree initialized from the winner so any error,
         # cancellation, DiffGate violation, or verification regression leaves craft_handle intact.
         graft_label = f"{run_id}-arena-graft"
@@ -1580,34 +1894,61 @@ class ArenaStage:
         )
         created_handles.append(("graft", planned_graft))
         graft_idx = len(created_handles) - 1
-        graft_handle = self._create_arena_sandbox(
-            label=graft_label,
-            resolved_base_sha=resolved_base_sha,
-            sandbox_source_root=sandbox_source_root,
-        )
-        created_handles[graft_idx] = ("graft", graft_handle)
-        graft_baseline = snapshot_sandbox_state(graft_handle)
-        save_sandbox_baseline(graft_handle, graft_baseline)
+        try:
+            graft_handle = self._create_arena_sandbox(
+                label=graft_label,
+                resolved_base_sha=resolved_base_sha,
+                sandbox_source_root=sandbox_source_root,
+            )
+            created_handles[graft_idx] = ("graft", graft_handle)
+            graft_baseline = snapshot_sandbox_state(graft_handle)
+            save_sandbox_baseline(graft_handle, graft_baseline)
 
-        graft_promoter = CraftStage(
-            store=self.store,
-            workspace_root=graft_handle.workspace_path,
-            provider=self.provider,
-            artifacts_root=self.artifacts_root,
-            sandbox_root=self.sandbox_root,
-            execution_drivers=self.execution_drivers,
-            driver_registry=self.driver_registry,
-            model_provider=self.model_provider,
-            on_driver_handle=self.on_driver_handle,
-            command_runner=self._run_command,
-            allow_unsandboxed_repro=self._allow_unsandboxed_repro,
-        )
-        graft_promoter._promote_sandbox_to_workspace(
-            winner_handle,
-            winner_baseline,
-            sketch,
-            node_name=node_name,
-        )
+            graft_promoter = CraftStage(
+                store=self.store,
+                workspace_root=graft_handle.workspace_path,
+                provider=self.provider,
+                artifacts_root=self.artifacts_root,
+                sandbox_root=self.sandbox_root,
+                execution_drivers=self.execution_drivers,
+                driver_registry=self.driver_registry,
+                model_provider=self.model_provider,
+                on_driver_handle=self.on_driver_handle,
+                command_runner=self._run_command,
+                allow_unsandboxed_repro=self._allow_unsandboxed_repro,
+            )
+            graft_promoter._promote_sandbox_to_workspace(
+                winner_handle,
+                winner_baseline,
+                sketch,
+                node_name=node_name,
+            )
+        except (
+            TurnCancelledError,
+            concurrent.futures.CancelledError,
+            asyncio.CancelledError,
+        ) as exc:
+            raise CraftPause(
+                node_name,
+                f"Arena graft setup cancelled; winner craft sandbox preserved untouched: {exc}",
+                route="blocked",
+                pause_kind="blocked",
+            ) from exc
+        except CraftPause:
+            raise
+        except OSError as exc:
+            raise CraftPause(
+                node_name,
+                f"Arena graft staging I/O failed ({type(exc).__name__}: {exc}); "
+                "winner craft sandbox preserved untouched.",
+                route="blocked",
+                pause_kind="blocked",
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - preserve winner sandbox on graft setup failure
+            return _fallback_to_winner(
+                f"Arena graft staging failed ({type(exc).__name__}: {exc}); "
+                "winner craft sandbox preserved untouched."
+            )
 
         winner_diff = capture_sandbox_diff(graft_handle, graft_baseline)
         source_blocks: list[str] = []
@@ -1624,12 +1965,23 @@ class ArenaStage:
                 f"--- Source candidate {item.source_candidate_id} diff ---\n"
                 f"```diff\n{src_patch}\n```"
             )
-        graft_plan = json.dumps(
-            [item.model_dump(mode="json") for item in active_grafts],
-            ensure_ascii=False,
-            indent=2,
+        graft_plan = _remap_host_workspace_paths(
+            json.dumps(
+                [item.model_dump(mode="json") for item in active_grafts],
+                ensure_ascii=False,
+                indent=2,
+            ),
+            self.workspace_root,
+            graft_handle.workspace_path,
         )
-        constraints_block = _format_constraints_block(constraints)
+        remapped_input = _remap_host_workspace_paths(
+            raw_input, self.workspace_root, graft_handle.workspace_path
+        )
+        remapped_constraints = [
+            _remap_host_workspace_paths(item, self.workspace_root, graft_handle.workspace_path)
+            for item in constraints
+        ]
+        constraints_block = _format_constraints_block(remapped_constraints)
         worktree_boundary = _worktree_boundary_instruction(
             graft_handle.workspace_path, self.workspace_root
         )
@@ -1651,10 +2003,10 @@ class ArenaStage:
             else "Suggested write_scope (advisory; respect forbidden_globs)"
         )
         user_prompt = (
-            f"Goal:\n{raw_input}{constraints_block}\n\n"
-            f"Sandbox Root (use this directory for all file paths): "
-            f"{graft_handle.workspace_path}\n"
-            f"Winning candidate: {verdict.winner_id}\n"
+            f"Sandbox Root (ALL reads, edits, and commands MUST stay inside this directory; "
+            f"NEVER edit `{self.workspace_root}`): {graft_handle.workspace_path}\n"
+            f"Winning candidate: {verdict.winner_id}\n\n"
+            f"Goal:\n{remapped_input}{constraints_block}\n\n"
             f"{scope_label}: {json.dumps(sketch.write_scope)}\n"
             f"Forbidden globs: {json.dumps(rubric.forbidden_globs)}\n"
             f"Verification commands: {json.dumps(rubric.verification_plan)}\n\n"
@@ -1663,6 +2015,7 @@ class ArenaStage:
             f"{_trim_output(winner_diff, _MAX_GRAFT_DIFF_CHARS)}\n```\n\n"
             + "\n\n".join(source_blocks)
         )
+
         try:
             graft_outcome, _ = self._run_worker_turn(
                 run_id=run_id,
@@ -1691,22 +2044,32 @@ class ArenaStage:
             ) from exc
         except CraftPause:
             raise
-        except Exception as exc:  # noqa: BLE001 - preserve winner sandbox on graft failure
+        except OSError as exc:
             raise CraftPause(
                 node_name,
-                f"Arena graft turn failed ({type(exc).__name__}: {exc}); "
+                f"Arena graft persistence failed ({type(exc).__name__}: {exc}); "
                 "winner craft sandbox preserved untouched.",
                 route="blocked",
                 pause_kind="blocked",
             ) from exc
+        except Exception as exc:  # noqa: BLE001 - preserve winner sandbox on graft failure
+            return _fallback_to_winner(
+                f"Arena graft turn failed ({type(exc).__name__}: {exc}); "
+                "winner craft sandbox preserved untouched."
+            )
 
-        if _is_cancelled_stop_reason(graft_outcome.stop_reason) or not graft_outcome.completed:
+        if _is_cancelled_stop_reason(graft_outcome.stop_reason):
             raise CraftPause(
                 node_name,
-                f"Arena graft turn did not complete (stop_reason={graft_outcome.stop_reason!r}); "
+                f"Arena graft turn cancelled (stop_reason={graft_outcome.stop_reason!r}); "
                 "winner craft sandbox preserved untouched.",
                 route="blocked",
                 pause_kind="blocked",
+            )
+        if not graft_outcome.completed:
+            return _fallback_to_winner(
+                f"Arena graft turn did not complete (stop_reason={graft_outcome.stop_reason!r}); "
+                "winner craft sandbox preserved untouched."
             )
 
         cleanup_scope: Sequence[str] | None = sketch.write_scope if strict_scope else None
@@ -1732,12 +2095,9 @@ class ArenaStage:
             node_name=node_name,
         )
         if not verified or exit_code != 0:
-            raise CraftPause(
-                node_name,
+            return _fallback_to_winner(
                 f"Arena graft failed verification (exit={exit_code}); "
-                f"winner craft sandbox preserved untouched.\n{excerpt}",
-                route="blocked",
-                pause_kind="blocked",
+                f"winner craft sandbox preserved untouched.\n{excerpt}"
             )
         clean_ephemeral_artifacts(graft_handle, graft_baseline, write_scope=cleanup_scope)
         post_gate = run_diff_gate(
@@ -1755,12 +2115,9 @@ class ArenaStage:
                 pause_kind="blocked",
             )
         if not post_gate.changed_paths:
-            raise CraftPause(
-                node_name,
+            return _fallback_to_winner(
                 "Arena graft reverted all winner changes; "
-                "winner craft sandbox preserved untouched.",
-                route="blocked",
-                pause_kind="blocked",
+                "winner craft sandbox preserved untouched."
             )
 
         # Persist grafted.patch BEFORE mutating craft_handle so an artifact write failure
@@ -2141,7 +2498,7 @@ class ArenaStage:
                         remove_sandbox(craft_handle, strict=False)
                 raise
 
-            final_diff, final_changed, _applied_grafts = self._apply_graft_turn(
+            final_diff, final_changed, applied_grafts = self._apply_graft_turn(
                 run_id=run_id,
                 node_name=node_name,
                 raw_input=raw_input,
@@ -2227,6 +2584,7 @@ class ArenaStage:
                     "rubric": dumped_rubric,
                     "candidates": dumped_candidates,
                     "verdict": dumped_verdict,
+                    "applied_grafts": [item.model_dump(mode="json") for item in applied_grafts],
                     "changed_paths": final_changed,
                 },
                 ensure_ascii=False,
