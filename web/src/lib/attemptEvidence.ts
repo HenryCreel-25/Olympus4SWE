@@ -1,10 +1,11 @@
 import type { RecordedAttemptArtifacts } from "../api/types";
-import { publicId } from "./evidenceId";
+import { publicId, publicEvidenceSummary } from "./evidenceId";
 
 type CheckOutcome = "通过" | "未通过" | "结果未记录";
 
-export function summarizeAttempt(art: RecordedAttemptArtifacts, taskId: string, attempt: number) {
+export function summarizeAttempt(art: RecordedAttemptArtifacts, taskId: string, attempt: number, showLogs = false) {
   const checks = new Map<string, CheckOutcome>();
+  const logs: [string, string][] = [];
   const sections = art.manifest_md.split(/^## Acceptance checks[^\S\n]*$/m);
   const manifest = sections.length > 1 ? sections[sections.length - 1].split(/^## /m)[0] : "";
   for (const line of manifest.split(/\r?\n/)) {
@@ -19,6 +20,10 @@ export function summarizeAttempt(art: RecordedAttemptArtifacts, taskId: string, 
     const id = checks.has(unnumbered) ? unnumbered : name;
     if (header) checks.set(id, Number(header[1]) === 0 ? "通过" : "未通过");
     else if (!checks.has(id)) checks.set(id, "结果未记录");
+    if (showLogs) {
+      const lines = log.split(/\r?\n/).flatMap(line => publicEvidenceSummary(line) ?? []).slice(0, 20);
+      if (lines.length) logs.push([name, lines.join("\n")]);
+    }
   }
   const files = new Set<string>();
   let added = 0;
@@ -41,7 +46,7 @@ export function summarizeAttempt(art: RecordedAttemptArtifacts, taskId: string, 
   }
   const reviews = art.verdicts.filter(v => v.task_id === taskId && v.attempt === attempt);
   return {
-    checks: [...checks], files: [...files], added, removed, hasPatch: Boolean(art.diff_patch.trim()),
+    checks: [...checks], files: [...files], logs, added, removed, hasPatch: Boolean(art.diff_patch.trim()),
     reviewCount: reviews.length, reviewsPassed: reviews.filter(v => v.passed).length,
   };
 }

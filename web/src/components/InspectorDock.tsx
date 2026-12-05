@@ -21,6 +21,7 @@ import {
 import { taskDispatchStates } from "../lib/taskDispatch";
 import type { Workbench, WorkbenchState } from "../state/workbench";
 import { RecordedArtifactCards } from "./Artifacts";
+import { TaskRetryProgress } from "./TaskRetryProgress";
 import { Badge, Card, KeyValues, Notice, ReceiptBlock, Row, SubPane, ToolRow } from "./ui";
 
 interface DockContent {
@@ -290,8 +291,13 @@ function taskDock(workbench: Workbench, state: WorkbenchState, projection: RunPr
       <Notice level="info">{tr("该任务尚未执行工具调用")}</Notice>
     ),
     tabs: <Tabs workbench={workbench} active={state.activeTab} />,
-    body: <TaskBody workbench={workbench} state={state} projection={projection} task={task}
-      waitingOn={dispatch?.kind === "waiting" ? dispatch.dependencies : undefined} />,
+    body: <>
+      {state.view === "topology" && state.dockOpen && (
+        <TaskRetryProgress key={projection.run_id} workbench={workbench} projection={projection} task={task} />
+      )}
+      <TaskBody workbench={workbench} state={state} projection={projection} task={task}
+        waitingOn={dispatch?.kind === "waiting" ? dispatch.dependencies : undefined} />
+    </>,
     receipt: <ReceiptBlock receipt={task.receipt} />,
   };
 }

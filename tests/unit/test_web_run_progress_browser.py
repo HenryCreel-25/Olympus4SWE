@@ -181,6 +181,84 @@ def test_execution_budget_pause_opens_usage_instead_of_retry(workbench, browser)
     expect(page.get_by_text("模型用量", exact=True)).to_be_visible()
 
 
+def test_live_retry_progress_pairs_leases_and_archived_evidence(workbench, browser):
+    store, run_id, url = workbench
+    task_id = "T03-R1"
+    plan = store.get_run(run_id)["plan"]
+    store.save_plan(run_id, plan.model_copy(update={"tasks": [
+        task.model_copy(update={"lease_generation": 2}) if task.task_id == task_id else task
+        for task in plan.tasks
+    ]}))
+
+    def emit(kind, generation, **payload):
+        return store.append_event(
+            run_id=run_id, stage="orchestrate", event_type=kind, actor="fixture",
+            payload={"task_id": task_id, "lease_generation": generation, **payload},
+        ).event_seq
+
+    emit("task.leased", 2, attempt=2)
+    failure = emit("task.blocked", 2)
+    artifacts = store.db_path.parent / ".olympus" / "runs" / run_id / "artifacts" / task_id
+    secret = "sk-fixture-do-not-render-this-value"
+    for attempt, code, message in ((2, 1, "Duplicate promotion detected"),
+                                   (3, 0, "Promotion issued once")):
+        folder = artifacts / f"attempt-{attempt}"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "check-smoke.log").write_text(
+            f"command: python -m unittest\nexit_code: {code}\n--- stdout ---\n"
+            f"{message}\n{secret}\n", encoding="utf-8",
+        )
+
+    page = browser.new_page()
+    expect = playwright.expect
+    page.goto(f"{url}/?run={run_id}&lang=zh#topology")
+    page.get_by_role("button", name="注入提示", exact=True).click()
+    dialog = page.locator("#hitl-dialog")
+    hint = "在同一事务内检查候补是否已递补"
+    dialog.get_by_role("textbox").fill(hint)
+    with page.expect_request(lambda request: request.method == "POST"
+                             and request.url.endswith("/command")) as request:
+        dialog.get_by_role("button", name="确认提交", exact=True).click()
+    assert request.value.post_data_json["hint"] == hint
+    card = page.locator("#task-retry-progress")
+    expect(card.get_by_role("status")).to_have_text("等待重新派发")
+    expect(card.get_by_role("button", name=f"查看事件 {failure}")).to_be_visible()
+    emit("task.accepted", 2)  # A late event for the old lease cannot complete the retry.
+    expect(card.get_by_role("status")).to_have_text("等待重新派发")
+
+    leased = store.acquire_task_lease(run_id, task_id)
+    assert leased.attempt == 3 and leased.lease_generation == 3
+    expect(card.get_by_role("status")).to_have_text("正在重新执行")
+    emit("task.accepted", 2)
+    verifying = emit("task.verifying", 3)
+    expect(card.get_by_role("status")).to_have_text("正在核验本次尝试")
+    expect(card.get_by_role("button", name=f"查看事件 {verifying}")).to_be_visible()
+
+    store.update_task_with_lease(
+        run_id=run_id, task_id=task_id, expected_lease_generation=3, actor="fixture",
+        event_type="task.accepted",
+        mutator=lambda task: task.model_copy(update={"status": TaskStatus.ACCEPTED}),
+    )
+    accepted = store.list_events(run_id, after_seq=verifying)[-1].event_seq
+    expect(card.get_by_role("status")).to_have_text("本次重试已验收")
+    # Force the retry sequence out of the projection's recent-event window.
+    for _ in range(81):
+        emit("task.unrelated", 3, task_id="T05")
+    page.reload()
+    page.locator(f'#dag-graph [data-task-id="{task_id}"]').click()
+    expect(card.get_by_role("status")).to_have_text("本次重试已验收")
+    card.get_by_text("查看重试前后的检查证据").click()
+    previous = card.get_by_role("region", name="第 2 次尝试")
+    current = card.get_by_role("region", name="第 3 次尝试")
+    expect(previous.get_by_text("smoke", exact=True).locator("..")).to_contain_text("未通过")
+    expect(current.get_by_text("smoke", exact=True).locator("..")).to_contain_text("通过")
+    previous.get_by_text("检查日志 · smoke").click()
+    expect(previous.get_by_text("Duplicate promotion detected", exact=False)).to_be_visible()
+    expect(card.get_by_text(secret)).to_have_count(0)
+    card.get_by_role("button", name=f"查看事件 {accepted}").first.click()
+    expect(page).to_have_url(re.compile(rf"event={accepted}#events$"))
+
+
 def test_spec_version_history_matches_prior_saves_and_exports_at_the_cursor(workbench, browser):
     store, run_id, url = workbench
     spec_id = "spec-version-evidence"

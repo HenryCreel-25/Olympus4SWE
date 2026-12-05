@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from olympus.core.contracts import ApprovalDecision, ApprovalRecord, ApprovalTarget, TaskPlan
-from olympus.core.store import RunStore
+from olympus.core.store import ConcurrencyConflictError, RunStore
 from olympus.providers.base import ChatMessage, LLMResponse, MockLLMProvider, ToolSpec
 from olympus.web.server import AriadneApp, create_fastapi_app
 from olympus.web.supervisor import RunSupervisor
@@ -1016,7 +1016,15 @@ def test_ariadne_pause_cancels_worker_without_spending_a_review_cycle(tmp_path: 
         assert worker_in_flight.wait(15)
         accepted_before = store.get_run(run_id)["plan"].tasks[0]
         assert accepted_before.task_id == "T0" and accepted_before.status == "accepted"
-        paused = app.execute_command(run_id, {"action": "pause"})
+        # Active-run events can advance the revision before the pause command commits.
+        # Apply the same refresh-and-retry policy a caller uses after a revision conflict.
+        for retry in range(5):
+            try:
+                paused = app.execute_command(run_id, {"action": "pause"})
+                break
+            except ConcurrencyConflictError:
+                if retry == 4:
+                    raise
         assert paused["projection"]["status"] == "paused"
         release_worker.set()
         supervisor.wait(run_id, timeout=10)

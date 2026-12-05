@@ -7,8 +7,9 @@ import type { AttemptRef, TaskIncident } from "../lib/taskIncidents";
 
 type LoadState = "loading" | "missing" | "error" | ReturnType<typeof summarizeAttempt>;
 
-function AttemptColumn({ runId, taskId, attempt, onEvent }: {
+export function AttemptColumn({ runId, taskId, attempt, onEvent, showCheckLogs = false }: {
   runId: string; taskId: string; attempt: AttemptRef; onEvent: (seq: number) => void;
+  showCheckLogs?: boolean;
 }) {
   const t = useT();
   const [state, setState] = useState<LoadState>("loading");
@@ -17,12 +18,12 @@ function AttemptColumn({ runId, taskId, attempt, onEvent }: {
     const abort = new AbortController();
     setState("loading");
     fetchAttemptArtifacts(runId, taskId, attempt.number, abort.signal).then(art => {
-      if (!abort.signal.aborted) setState(summarizeAttempt(art, taskId, attempt.number));
+      if (!abort.signal.aborted) setState(summarizeAttempt(art, taskId, attempt.number, showCheckLogs));
     }).catch(error => {
       if (!abort.signal.aborted) setState(error instanceof ApiError && error.status === 404 ? "missing" : "error");
     });
     return () => abort.abort();
-  }, [runId, taskId, attempt.number, request]);
+  }, [runId, taskId, attempt.number, request, showCheckLogs]);
 
   const title = t("第 {n} 次尝试", { n: attempt.number });
   return <section className="attempt-column" aria-label={title}>
@@ -40,6 +41,10 @@ function AttemptColumn({ runId, taskId, attempt, onEvent }: {
           <code>{id}</code>{" "}<span className="badge"
             data-variant={outcome === "通过" ? "ok" : outcome === "未通过" ? "bad" : "muted"}>{t(outcome)}</span>
         </li>)}</ul> : <p>{t("没有已记录的检查结果。")}</p>}
+        {state.logs.map(([id, log]) => <details key={id}>
+          <summary>{t("检查日志 · {id}", { id })}</summary>
+          <pre className="code-block scroller">{log}</pre>
+        </details>)}
         {state.reviewCount > 0 && <p>{t("独立复核：{pass}/{total} 份通过", {
           pass: state.reviewsPassed, total: state.reviewCount,
         })}</p>}
