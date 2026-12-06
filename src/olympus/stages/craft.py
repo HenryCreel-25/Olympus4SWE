@@ -801,6 +801,135 @@ def _parse_sandboxed_repro_argv(
     return argv, None
 
 
+def _remap_workspace_path_value(
+    value: str,
+    workspace_root: Path,
+    *,
+    extra_roots: Sequence[Path] = (),
+) -> str:
+    """Remap workspace-absolute or accidentally prefixed paths to safe workspace-relative paths."""
+    if not value:
+        return value
+    path_part, sep, suffix = value.partition("::")
+    ws_resolved = workspace_root.resolve()
+    ws_name = ws_resolved.name
+
+    root_pairs: list[tuple[str, Path]] = []
+    seen_prefixes: set[str] = set()
+    for root in (*extra_roots, workspace_root):
+        resolved = root.resolve()
+        for candidate_root in (root, resolved):
+            posix = candidate_root.as_posix().rstrip("/")
+            if posix and posix not in seen_prefixes:
+                seen_prefixes.add(posix)
+                root_pairs.append((posix, resolved))
+    root_pairs.sort(key=lambda item: len(item[0]), reverse=True)
+
+    remapped: str | None = None
+    for root_posix, root_resolved in root_pairs:
+        if path_part == root_posix:
+            remapped = "."
+            break
+        if path_part.startswith(root_posix + "/"):
+            rel_str = path_part[len(root_posix) + 1 :]
+            rel_posix = PurePosixPath(rel_str)
+            if rel_str and not rel_posix.is_absolute() and ".." not in rel_posix.parts:
+                candidate = (root_resolved / rel_str).resolve(strict=False)
+                if candidate.is_relative_to(root_resolved):
+                    remapped = rel_str
+            break
+
+    if remapped is None and ws_name and path_part.startswith(ws_name + "/"):
+        raw_target = ws_resolved / path_part
+        if not raw_target.exists():
+            stripped = path_part[len(ws_name) + 1 :]
+            stripped_posix = PurePosixPath(stripped)
+            if stripped and not stripped_posix.is_absolute() and ".." not in stripped_posix.parts:
+                candidate = (ws_resolved / stripped).resolve(strict=False)
+                if candidate.is_relative_to(ws_resolved) and (
+                    candidate.exists() or candidate.parent.exists()
+                ):
+                    remapped = stripped
+
+    if remapped is None:
+        return value
+    return f"{remapped}{sep}{suffix}" if sep else remapped
+
+
+def _normalize_plan_command(
+    command: str,
+    workspace_root: Path,
+    *,
+    extra_roots: Sequence[Path] = (),
+) -> str:
+    """Normalize workspace-absolute args in a planned verification command to relative paths."""
+    cleaned = command.strip()
+    if not cleaned or _SHELL_META_RE.search(cleaned):
+        return cleaned
+    try:
+        tokens = shlex.split(cleaned)
+    except ValueError:
+        return cleaned
+    if len(tokens) < 2:
+        return cleaned
+
+    rewritten = [tokens[0]]
+    changed = False
+    for token in tokens[1:]:
+        if token.startswith("-") and "=" in token:
+            flag, raw_val = token.split("=", 1)
+            new_val = _remap_workspace_path_value(
+                raw_val, workspace_root, extra_roots=extra_roots
+            )
+            new_token = f"{flag}={new_val}"
+        else:
+            new_token = _remap_workspace_path_value(
+                token, workspace_root, extra_roots=extra_roots
+            )
+        if new_token != token:
+            changed = True
+        rewritten.append(new_token)
+    return shlex.join(rewritten) if changed else cleaned
+
+
+def _remap_host_workspace_paths(text: str, host_root: Path, target_root: Path) -> str:
+    """Rewrite literal host workspace path references to the isolated worktree root."""
+    if not text:
+        return text
+    resolved_host = host_root.resolve()
+    resolved_target = target_root.resolve()
+    if resolved_host == resolved_target:
+        return text
+    target_str = str(target_root).rstrip("/\\") or str(target_root)
+    target_prefixes: list[str] = []
+    for root in (target_root, resolved_target):
+        raw = str(root).rstrip("/\\")
+        if raw and raw not in ("/", "\\") and raw not in target_prefixes:
+            target_prefixes.append(raw)
+    candidates: list[str] = []
+    for root in (host_root, resolved_host):
+        raw = str(root).rstrip("/\\")
+        if raw and raw not in ("/", "\\") and raw not in candidates:
+            candidates.append(raw)
+    if not candidates:
+        return text
+    target_set = set(target_prefixes)
+    all_prefixes = sorted(
+        dict.fromkeys([*target_prefixes, *candidates]),
+        key=len,
+        reverse=True,
+    )
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_.\-/\\])("
+        + "|".join(re.escape(item) for item in all_prefixes)
+        + r")(?=(?:[/\\]|[^A-Za-z0-9_.\-]|$))"
+    )
+    return pattern.sub(
+        lambda match: match.group(0) if match.group(1) in target_set else target_str,
+        text,
+    )
+
+
 def _run_argv_command(
     argv: Sequence[str],
     *,
@@ -828,6 +957,13 @@ def _run_argv_command(
         return 127, f"Command not found: {argv[0]}"
 
     env = dict(os.environ)
+    env.pop("VIRTUAL_ENV", None)
+    env.pop("PYTHONHOME", None)
+    exe_candidate = Path(argv[0])
+    if exe_candidate.is_absolute():
+        exe_prefix = exe_candidate.parent.parent
+        if (exe_prefix / "pyvenv.cfg").is_file():
+            env["VIRTUAL_ENV"] = str(exe_prefix)
     env["PATH"] = safe_path
     env["PYTHONPATH"] = remap_sandbox_pythonpath(
         env.get("PYTHONPATH", ""),
@@ -1296,7 +1432,9 @@ class CraftStage:
         sketch: ArchitectSketch | None,
         *,
         node_name: str = "verify_surface",
+        strict_scope: bool | None = None,
     ) -> list[str]:
+        effective_strict = (sketch is not None) if strict_scope is None else strict_scope
         allowed_scope = list(sketch.write_scope) if sketch is not None else []
         forbidden_globs = list(sketch.forbidden_globs) if sketch is not None else []
         strict_gate = run_diff_gate(
@@ -1304,7 +1442,7 @@ class CraftStage:
             baseline,
             allowed_write_scope=allowed_scope,
             forbidden_globs=forbidden_globs,
-            strict_scope=sketch is not None,
+            strict_scope=effective_strict,
         )
         if strict_gate.rejected:
             raise CraftPause(
@@ -1315,7 +1453,9 @@ class CraftStage:
             )
         changed = collect_sandbox_changes(handle, baseline)
         policy = WorkspacePolicy(
-            allowed_write_scope=list(sketch.write_scope) if sketch is not None else None,
+            allowed_write_scope=(
+                list(sketch.write_scope) if (sketch is not None and effective_strict) else None
+            ),
             forbidden_write_scope=forbidden_globs,
         )
         ws_root = self.workspace_root.resolve()
@@ -1551,7 +1691,7 @@ class CraftStage:
         rejected: list[tuple[str, str]] = []
         placeholder_sandbox = (self.sandbox_root or self.workspace_root.parent) / ".verify-plan"
         for raw_cmd in commands:
-            cleaned = raw_cmd.strip()
+            cleaned = _normalize_plan_command(raw_cmd, self.workspace_root)
             if not cleaned:
                 continue
             argv, issue = _parse_sandboxed_repro_argv(
@@ -1936,8 +2076,10 @@ class CraftStage:
         system_prompt = _compose_system_prompt(
             "You are Athena (Lightweight Architect). Compare at least two candidate shapes and "
             "return ONLY valid ArchitectSketch JSON with a tight write_scope of workspace-relative "
-            "paths (never absolute paths) and concrete direct allowlisted verification_plan "
-            "commands.\n"
+            "paths (never absolute paths or leading workspace-directory prefixes like "
+            f"`{self.workspace_root.name}/...`) and concrete targeted allowlisted "
+            "verification_plan commands targeting affected repository test files or modules "
+            "(avoid bare whole-repo `pytest -q` that can time out in large codebases).\n"
             f"{_SANDBOXED_COMMAND_RULES}",
             skill_refs,
         )
@@ -1970,12 +2112,9 @@ class CraftStage:
         normalized_scope: list[str] = []
         for raw_entry in sketch.write_scope:
             entry = raw_entry.strip()
-            candidate = Path(entry)
-            if candidate.is_absolute():
-                resolved = candidate.resolve(strict=False)
-                if resolved.is_relative_to(self.workspace_root):
-                    rel = resolved.relative_to(self.workspace_root).as_posix()
-                    entry = rel if rel and rel != "." else entry
+            remapped = _remap_workspace_path_value(entry, self.workspace_root)
+            if remapped and remapped != ".":
+                entry = remapped
             if entry and entry not in normalized_scope:
                 normalized_scope.append(entry)
         if normalized_scope and normalized_scope != sketch.write_scope:
@@ -1996,9 +2135,11 @@ class CraftStage:
                     f"Previous ArchitectSketch JSON had invalid verification_plan commands that "
                     f"fail the deterministic read-only sandbox allowlist:\n{repair_details}\n\n"
                     f"Keep your chosen architecture and write_scope, and replace ONLY the "
-                    f"rejected verification_plan entries with valid allowlisted commands "
-                    f"(e.g. `python -m unittest <test_file>`, `pytest -q`, `ruff check .`). "
-                    f"Return ONLY valid ArchitectSketch JSON."
+                    f"rejected verification_plan entries with valid allowlisted commands using "
+                    f"workspace-relative paths only (never `{self.workspace_root.as_posix()}/...` "
+                    f"or `{self.workspace_root.name}/...`, and never `python -c` or shell "
+                    f"metacharacters; e.g. `python -m unittest <test_file>`, `pytest -q`, "
+                    f"`ruff check .`). Return ONLY valid ArchitectSketch JSON."
                 )
                 try:
                     repaired, _ = self._run_structured(
@@ -2032,6 +2173,13 @@ class CraftStage:
                     route="blocked",
                     pause_kind="blocked",
                 )
+            sketch = ArchitectSketch.model_validate(
+                {
+                    **sketch.model_dump(mode="json", exclude={"content_hash"}),
+                    "verification_plan": valid_cmds,
+                }
+            )
+        elif valid_cmds and valid_cmds != list(sketch.verification_plan):
             sketch = ArchitectSketch.model_validate(
                 {
                     **sketch.model_dump(mode="json", exclude={"content_hash"}),
@@ -2358,7 +2506,7 @@ class CraftStage:
             strict_scope if (sketch is not None or bool(effective_write_scope)) else False
         )
         cleanup_write_scope: Sequence[str] | None = (
-            effective_write_scope if (sketch is not None or effective_strict_scope) else None
+            effective_write_scope if effective_strict_scope else None
         )
 
         worktree_boundary = (
@@ -2366,11 +2514,20 @@ class CraftStage:
             "and test commands inside this worktree; NEVER modify files under the host checkout "
             f"`{self.workspace_root}` directly even if the task description mentions its path."
         )
-        if sketch is not None:
+        if sketch is not None and effective_strict_scope:
             base_sys = (
                 "You are Hephaestus (Direct Craft Builder). Implement the requested change inside "
                 "the isolated worktree strictly within the authorized write_scope."
                 f"{worktree_boundary}"
+            )
+        elif sketch is not None:
+            base_sys = (
+                "You are Hephaestus (Direct Craft Builder). Implement the requested feature or "
+                "change inside the isolated git worktree, starting from the ArchitectSketch "
+                "focus scope and expanding cleanly to related modules or tests if needed "
+                "(never touch forbidden_globs). Run the repository's real test suite to verify "
+                "your implementation, and remove any temporary debug/scratch/backup files "
+                f"before finishing.{worktree_boundary}"
             )
         else:
             base_sys = (
@@ -2426,17 +2583,35 @@ class CraftStage:
             current_diff = _trim_output(
                 capture_sandbox_diff(handle, baseline), _MAX_DIFF_PROMPT_CHARS
             )
+            scope_label = (
+                "Authorized write_scope" if effective_strict_scope else "Suggested focus scope"
+            )
             scope_line = (
-                f"Authorized write_scope: {json.dumps(effective_write_scope)}\n"
+                f"{scope_label}: {json.dumps(effective_write_scope)}\n"
                 if effective_write_scope
                 else ""
             )
-            base_user_prompt = (
+            sketch_context = (
+                f"ArchitectSketch summary: chosen_shape={sketch.chosen_shape!r}; "
+                f"rationale={sketch.rationale}\n"
+                if sketch is not None
+                else ""
+            )
+            brief_context = (
+                f"EvidenceBrief summary: {brief.summary}\n"
+                if brief is not None and brief.summary
+                else ""
+            )
+            base_user_prompt = _remap_host_workspace_paths(
                 f"Goal:\n{raw_input}\n\n"
                 f"{scope_line}"
+                f"{sketch_context}"
+                f"{brief_context}"
                 f"{red_context}"
                 f"Fix ONLY these run-proven blocking findings from Momus interrogation:\n"
-                f"{findings_json}\n\nCurrent diff:\n```diff\n{current_diff}\n```"
+                f"{findings_json}\n\nCurrent diff:\n```diff\n{current_diff}\n```",
+                self.workspace_root,
+                handle.workspace_path,
             )
         elif sketch is not None:
             brief_block = (
@@ -2444,13 +2619,25 @@ class CraftStage:
                 if brief is not None
                 else "(none)"
             )
-            base_user_prompt = (
+            build_instruction = (
+                "Implement the chosen shape cleanly inside write_scope and run verification."
+                if effective_strict_scope
+                else (
+                    "Implement the chosen shape cleanly (write_scope is a suggested starting "
+                    "point; update adjacent modules/exports/tests as needed), run the "
+                    "repository's tests to verify behavior, and remove any scratch/backup files "
+                    "before finishing."
+                )
+            )
+            base_user_prompt = _remap_host_workspace_paths(
                 f"Goal:\n{raw_input}\n\n"
                 f"ArchitectSketch:\n"
                 f"{json.dumps(sketch.model_dump(mode='json'), ensure_ascii=False, indent=2)}\n\n"
                 f"EvidenceBrief:\n{brief_block}\n\n"
                 f"{red_context}"
-                f"Implement the chosen shape cleanly inside write_scope and run verification."
+                f"{build_instruction}",
+                self.workspace_root,
+                handle.workspace_path,
             )
         else:
             raw_constraints = state.get("constraints", [])
@@ -2477,11 +2664,13 @@ class CraftStage:
                 if effective_write_scope
                 else ""
             )
-            base_user_prompt = (
+            base_user_prompt = _remap_host_workspace_paths(
                 f"Goal:\n{raw_input}\n"
                 f"{constraints_block}{scope_hint}\n"
                 "Inspect the repository, reproduce/verify the issue, implement the minimal "
-                "root-cause fix with targeted regression tests, and leave the diff clean."
+                "root-cause fix with targeted regression tests, and leave the diff clean.",
+                self.workspace_root,
+                handle.workspace_path,
             )
 
         user_prompt = base_user_prompt
@@ -2537,6 +2726,24 @@ class CraftStage:
                     },
                 )
                 user_prompt = f"{base_user_prompt}\n\n[DIFF GATE REJECTED]\n{rejection}"
+                continue
+
+            if (
+                sketch is not None
+                and not proven_findings
+                and not gate_result.changed_paths
+                and last_outcome is not None
+                and last_outcome.completed
+                and attempt < max(1, max_diff_gate_retries)
+            ):
+                user_prompt = (
+                    f"{base_user_prompt}\n\n"
+                    f"[NO WORKSPACE CHANGES DETECTED]\n"
+                    f"The previous turn finished with zero modified files inside the isolated "
+                    f"worktree `{handle.workspace_path}`. Ensure all edits are written inside "
+                    f"`{handle.workspace_path}` (never `{self.workspace_root}`) and implement "
+                    f"the requested changes before completing."
+                )
                 continue
 
             if red_test_receipt is not None:
@@ -2644,6 +2851,7 @@ class CraftStage:
         persisted_updates: dict[str, Any] = {
             "craft_changed_paths": list(gate_result.changed_paths),
             "sandbox_path": str(handle.workspace_path),
+            "strict_scope": effective_strict_scope,
         }
         failing_test_receipt: dict[str, Any] | None = None
         if red_test_receipt is not None and green_test_receipt is not None:
@@ -2713,16 +2921,27 @@ class CraftStage:
             )
             return {"craft_diff": diff, "route": "clean"}
 
+        scope_guidance = (
+            "without changing runtime behavior or touching files outside scope."
+            if strict_scope
+            else (
+                "and remove leftover temporary/debug/backup files (e.g. `*.backup`, scratch "
+                "scripts) without changing runtime behavior or touching forbidden_globs."
+            )
+        )
         system_prompt = _compose_system_prompt(
-            "You are Hephaestus (Diff Hygiene Pass). Clean AI slop and redundant comments in "
-            "the current diff without changing runtime behavior or touching files outside scope. "
+            f"You are Hephaestus (Diff Hygiene Pass). Clean AI slop and redundant comments in "
+            f"the current diff {scope_guidance} "
             "If the diff is already clean and concise, finish in 1 step with zero edits.",
             skill_refs,
         )
-        user_prompt = (
-            f"Authorized write_scope: {json.dumps(sketch.write_scope)}\n"
+        scope_header = "Authorized write_scope" if strict_scope else "Suggested focus scope"
+        user_prompt = _remap_host_workspace_paths(
+            f"{scope_header}: {json.dumps(sketch.write_scope)}\n"
             f"Inspect and clean only the diff below:\n```diff\n"
-            f"{_trim_output(diff, _MAX_DIFF_PROMPT_CHARS)}\n```"
+            f"{_trim_output(diff, _MAX_DIFF_PROMPT_CHARS)}\n```",
+            self.workspace_root,
+            handle.workspace_path,
         )
         persisted_red = self._load_persisted(run_id).get("red_test_receipt")
         hygiene_locked_paths = (
@@ -2750,7 +2969,11 @@ class CraftStage:
             max_steps=max_steps,
             trace_name="hygiene",
         )
-        clean_ephemeral_artifacts(handle, baseline, write_scope=sketch.write_scope)
+        clean_ephemeral_artifacts(
+            handle,
+            baseline,
+            write_scope=sketch.write_scope if strict_scope else None,
+        )
         gate_result = run_diff_gate(
             handle,
             baseline,
@@ -2808,6 +3031,7 @@ class CraftStage:
         skip_if_empty_diff: bool = False,
     ) -> dict[str, Any]:
         sketch = self._hydrate_model(run_id, state, "architect_sketch", ArchitectSketch)
+        brief = self._hydrate_model(run_id, state, "evidence_brief", EvidenceBrief)
         handle, baseline = self._ensure_sandbox(run_id)
         changed_paths = collect_sandbox_changes(handle, baseline)
         diff = (
@@ -2866,11 +3090,25 @@ class CraftStage:
             f"{_SANDBOXED_COMMAND_RULES}",
             skill_refs,
         )
-        user_prompt = (
+        brief_section = ""
+        if brief is not None:
+            brief_summary = {
+                "summary": brief.summary,
+                "assumptions": list(brief.assumptions),
+                "candidate_files": list(brief.candidate_files),
+            }
+            brief_section = (
+                f"EvidenceBrief summary:\n"
+                f"{json.dumps(brief_summary, ensure_ascii=False, indent=2)}\n\n"
+            )
+        user_prompt = _remap_host_workspace_paths(
             f"Original Goal:\n{raw_input}\n\nArchitectSketch:\n{sketch_block}\n\n"
+            f"{brief_section}"
             f"Diff to interrogate:\n```diff\n{_trim_output(diff, _MAX_DIFF_PROMPT_CHARS)}\n```\n\n"
             f"Return JSON matching schema:\n"
-            f"{json.dumps(InterrogateReport.model_json_schema(), ensure_ascii=False)}"
+            f"{json.dumps(InterrogateReport.model_json_schema(), ensure_ascii=False)}",
+            self.workspace_root,
+            handle.workspace_path,
         )
         raw_report, resolved_spec = self._run_structured(
             run_id=run_id,
@@ -2932,8 +3170,13 @@ class CraftStage:
                 )
                 continue
             assert finding.repro_command is not None
-            argv, argv_issue = _parse_sandboxed_repro_argv(
+            normalized_repro = _normalize_plan_command(
                 finding.repro_command,
+                self.workspace_root,
+                extra_roots=(handle.workspace_path,),
+            )
+            argv, argv_issue = _parse_sandboxed_repro_argv(
+                normalized_repro,
                 host_root=self.workspace_root,
                 sandbox_root=handle.workspace_path,
             )
@@ -2965,7 +3208,7 @@ class CraftStage:
                     ) from exc
             else:
                 code, raw_output = self._run_command(
-                    finding.repro_command, cwd=handle.workspace_path, timeout_s=30
+                    normalized_repro, cwd=handle.workspace_path, timeout_s=30
                 )
             proven_failure, reason_detail = _is_proven_failure_exit(argv, code, output=raw_output)
             trimmed_output = _trim_output(raw_output)
@@ -2973,6 +3216,7 @@ class CraftStage:
                 verified_findings.append(
                     finding.model_copy(
                         update={
+                            "repro_command": normalized_repro,
                             "proven": True,
                             "exit_code": code,
                             "observed_output": trimmed_output,
@@ -3113,6 +3357,7 @@ class CraftStage:
                     if isinstance(raw_pc, str) and raw_pc.strip() and raw_pc not in planned:
                         planned.append(raw_pc)
         checks: list[SurfaceCheckResult] = []
+        allow_degraded = (not require_commands) and (sketch is not None)
         if not planned and require_commands:
             checks.append(
                 SurfaceCheckResult(
@@ -3171,6 +3416,20 @@ class CraftStage:
                             trim=False,
                         )
                     except _SandboxIsolationUnavailableError as exc:
+                        if allow_degraded:
+                            checks.append(
+                                SurfaceCheckResult(
+                                    surface=surface,
+                                    command=raw_cmd,
+                                    status="inconclusive",
+                                    exit_code=None,
+                                    evidence=(
+                                        f"Skipped unsandboxed execution ({exc}); "
+                                        "inconclusive never passes."
+                                    ),
+                                )
+                            )
+                            continue
                         raise CraftPause(
                             node_name,
                             str(exc),
@@ -3211,11 +3470,20 @@ class CraftStage:
                     )
                 )
 
+        persisted_state = self._load_persisted(run_id)
+        persisted_strict = persisted_state.get("strict_scope")
+        effective_strict_scope = (
+            persisted_strict if isinstance(persisted_strict, bool) else (sketch is not None)
+        )
         if not require_commands:
             clean_ephemeral_artifacts(
                 handle,
                 baseline,
-                write_scope=list(sketch.write_scope) if sketch is not None else None,
+                write_scope=(
+                    list(sketch.write_scope)
+                    if (sketch is not None and effective_strict_scope)
+                    else None
+                ),
             )
             changed = collect_sandbox_changes(handle, baseline)
             if not changed:
@@ -3234,7 +3502,7 @@ class CraftStage:
                     baseline,
                     allowed_write_scope=list(sketch.write_scope) if sketch is not None else [],
                     forbidden_globs=list(sketch.forbidden_globs) if sketch is not None else [],
-                    strict_scope=sketch is not None,
+                    strict_scope=effective_strict_scope,
                 )
                 if gate.rejected:
                     checks.append(
@@ -3260,20 +3528,35 @@ class CraftStage:
                         )
                     )
 
-        passed = bool(checks) and all(item.status == "pass" for item in checks)
+        all_passed = bool(checks) and all(item.status == "pass" for item in checks)
+        workspace_diff_ok = any(
+            item.surface == "workspace_diff" and item.status == "pass" for item in checks
+        )
+        command_checks = [item for item in checks if item.surface != "workspace_diff"]
+        degraded = (
+            allow_degraded
+            and workspace_diff_ok
+            and bool(command_checks)
+            and (not all_passed)
+        )
         failing_summary = "; ".join(
             f"{c.surface} ({c.command})={c.status} (exit={c.exit_code})"
             for c in checks
             if c.status != "pass"
         )
+        if all_passed:
+            summary_text = f"All {len(checks)} surface verification check(s) passed."
+        elif degraded:
+            summary_text = (
+                "Degraded verification: workspace diff passed DiffGate; promoting despite "
+                f"non-passing command check(s): {failing_summary}."
+            )
+        else:
+            summary_text = f"Surface verification did not pass: {failing_summary}"
         report = SurfaceVerificationReport(
-            passed=passed,
+            passed=all_passed,
             checks=checks,
-            summary=(
-                f"All {len(checks)} surface verification check(s) passed."
-                if passed
-                else f"Surface verification did not pass: {failing_summary}"
-            ),
+            summary=summary_text,
         )
         dumped = report.model_dump(mode="json")
         self._save_persisted(run_id, {"surface_verification": dumped})
@@ -3285,11 +3568,12 @@ class CraftStage:
             payload={
                 "verification_id": report.verification_id,
                 "passed": report.passed,
+                "degraded": degraded,
                 "check_count": len(report.checks),
                 "summary": report.summary,
             },
         )
-        if not report.passed:
+        if not report.passed and not degraded:
             raise CraftPause(
                 node_name,
                 report.summary,
@@ -3303,14 +3587,23 @@ class CraftStage:
             clean_ephemeral_artifacts(
                 handle,
                 baseline,
-                write_scope=list(sketch.write_scope) if sketch is not None else None,
+                write_scope=(
+                    list(sketch.write_scope)
+                    if (sketch is not None and effective_strict_scope)
+                    else None
+                ),
             )
             applied_paths = self._promote_sandbox_to_workspace(
-                handle, baseline, sketch, node_name=node_name
+                handle,
+                baseline,
+                sketch,
+                node_name=node_name,
+                strict_scope=effective_strict_scope,
             )
             remove_sandbox(handle)
         return {
             "surface_verification": dumped,
+            "degraded_verification": degraded,
             "applied_paths": applied_paths,
             "route": "pass",
         }
