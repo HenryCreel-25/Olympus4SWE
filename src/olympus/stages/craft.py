@@ -15,6 +15,7 @@ import functools
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -60,6 +61,7 @@ from olympus.harness.worktree import (
     clean_ephemeral_artifacts,
     collect_sandbox_changes,
     create_sandbox,
+    is_ephemeral_artifact,
     load_sandbox_baseline,
     remove_sandbox,
     save_sandbox_baseline,
@@ -191,6 +193,78 @@ _ZERO_TEST_OUTPUT_RE = re.compile(
     r")"
 )
 _TEST_DIR_NAMES: frozenset[str] = frozenset({"test", "tests", "__tests__", "spec", "specs"})
+_HYGIENE_WALK_SKIP_DIRS: frozenset[str] = frozenset({".git", ".venv", ".olympus", "node_modules"})
+_HYGIENE_FIXTURE_DIR_NAMES: frozenset[str] = frozenset(
+    {"fixtures", "fixture", "testdata", "test_data", "__snapshots__"}
+)
+_HYGIENE_NOTE_SUFFIXES: frozenset[str] = frozenset({".md", ".txt", ".rst"})
+_HYGIENE_BACKUP_SUFFIXES: frozenset[str] = frozenset({".bak", ".orig", ".backup", ".tmp", ".old"})
+_HYGIENE_SCRATCH_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".sh",
+        ".bash",
+        ".js",
+        ".ts",
+        ".mjs",
+        ".cjs",
+        ".rb",
+        ".pl",
+        ".txt",
+        ".md",
+        ".log",
+        ".out",
+        ".patch",
+        ".diff",
+    }
+)
+_HYGIENE_SCRATCH_PREFIXES: tuple[str, ...] = ("temp_", "tmp_", "debug_", "scratch_")
+_HYGIENE_EXACT_SCRATCH_STEMS: frozenset[str] = frozenset({"temp", "tmp", "scratch"})
+_HYGIENE_UNAMBIGUOUS_NOTE_STEMS: frozenset[str] = frozenset(
+    {
+        "implementation_summary",
+        "implementation_report",
+        "change_summary",
+        "changes_summary",
+        "changes_made",
+        "summary_of_changes",
+        "fix_summary",
+        "fix_notes",
+        "patch_summary",
+        "patch_notes",
+        "bugfix_summary",
+        "bugfix_report",
+        "work_summary",
+        "work_notes",
+        "task_summary",
+        "test_summary",
+        "solution_summary",
+        "modification_summary",
+        "pr_summary",
+        "diff_summary",
+        "final_summary",
+        "final_report",
+        "debug_notes",
+        "scratch_notes",
+        "scratchpad",
+    }
+)
+_HYGIENE_ROOT_ONLY_NOTE_STEMS: frozenset[str] = frozenset(
+    {
+        "changes",
+        "summary",
+        "notes",
+        "solution",
+        "walkthrough",
+        "dev_notes",
+        "implementation_notes",
+        "review_notes",
+    }
+)
+_HYGIENE_CODE_REF_SUFFIXES: frozenset[str] = frozenset(
+    {".py", ".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs", ".sh", ".bash", ".rb", ".pl"}
+)
+_HYGIENE_MAX_REF_SCAN_BYTES = 512 * 1024
 _TEST_FILE_NAME_RE = re.compile(
     r"^(?:test_.*|.*_test\.[^.]+|.*\.test\.[^.]+|.*\.spec\.[^.]+|.*Tests?\.[^.]+|.*Spec\.[^.]+)$"
 )
@@ -1076,6 +1150,328 @@ def _compose_system_prompt(base_prompt: str, skill_refs: Sequence[str]) -> str:
     if not pack:
         return base_prompt
     return f"{base_prompt}\n\n{pack}"
+
+
+_TempArtifactKind = Literal["backup", "scratch_script", "summary_note"]
+
+
+def _normalize_rel_path(raw: str) -> str:
+    cleaned = raw.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.rstrip("/")
+
+
+def _classify_self_created_temp_artifact(rel: str) -> _TempArtifactKind | None:
+    """Classify repo-relative paths matching model-created temporary notes/scripts/backups."""
+    normalized = _normalize_rel_path(rel)
+    if not normalized:
+        return None
+    path = PurePosixPath(normalized)
+    if path.is_absolute() or ".." in path.parts or not path.parts:
+        return None
+    if any(part in _HYGIENE_WALK_SKIP_DIRS for part in path.parts[:-1]):
+        return None
+
+    parts = path.parts
+    suffix_lower = path.suffix.lower()
+    stem_lower = path.stem.lower()
+    stem_key = re.sub(r"[\s-]+", "_", stem_lower).strip("_")
+    in_fixture_dir = any(part.lower() in _HYGIENE_FIXTURE_DIR_NAMES for part in parts[:-1])
+
+    if (
+        is_ephemeral_artifact(normalized)
+        or suffix_lower in _HYGIENE_BACKUP_SUFFIXES
+        or (len(path.suffixes) >= 2 and path.suffixes[-2].lower() in _HYGIENE_BACKUP_SUFFIXES)
+    ):
+        return "backup"
+
+    if not in_fixture_dir and not _TEST_FILE_NAME_RE.match(parts[-1]):
+        if any(
+            stem_lower.startswith(prefix) and len(stem_lower) > len(prefix)
+            for prefix in _HYGIENE_SCRATCH_PREFIXES
+        ):
+            return "scratch_script"
+        if (
+            len(parts) == 1
+            and stem_lower in _HYGIENE_EXACT_SCRATCH_STEMS
+            and suffix_lower in _HYGIENE_SCRATCH_EXTENSIONS
+        ):
+            return "scratch_script"
+        if suffix_lower in _HYGIENE_NOTE_SUFFIXES:
+            if stem_key in _HYGIENE_UNAMBIGUOUS_NOTE_STEMS:
+                return "summary_note"
+            if len(parts) == 1 and stem_key in _HYGIENE_ROOT_ONLY_NOTE_STEMS:
+                return "summary_note"
+    return None
+
+
+def _newly_created_paths(
+    handle: SandboxHandle,
+    baseline: SandboxBaseline,
+    paths: Sequence[str],
+) -> set[str]:
+    """Return subset of ``paths`` proven absent from both ``baseline`` and ``base_commit``."""
+    before = baseline.mapping()
+    preexisting_ephemeral = set(baseline.preexisting_ephemeral)
+    candidates = [
+        normalized
+        for raw in paths
+        if (normalized := _normalize_rel_path(raw))
+        and normalized not in before
+        and normalized not in preexisting_ephemeral
+    ]
+    if not candidates:
+        return set()
+    if not baseline.is_git:
+        return set(candidates)
+    base_commit = baseline.base_commit or handle.base_commit
+    if not base_commit:
+        return set()
+    proc = subprocess.run(
+        [
+            "git",
+            "--literal-pathspecs",
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            base_commit,
+            "--",
+            *sorted(set(candidates)),
+        ],
+        cwd=str(handle.workspace_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return set()
+    tracked = {entry for entry in proc.stdout.split("\0") if entry}
+    return {rel for rel in candidates if rel not in tracked}
+
+
+def _extract_explicit_file_paths(
+    entries: Sequence[str],
+    workspace_root: Path,
+    sandbox_root: Path,
+) -> set[str]:
+    explicit: set[str] = set()
+    for raw in entries:
+        text = str(raw).strip()
+        if not text or text.endswith("/") or any(ch in text for ch in ("*", "?", "[")):
+            continue
+        remapped = _remap_workspace_path_value(
+            text, workspace_root, extra_roots=(sandbox_root,)
+        )
+        normalized = _normalize_rel_path(remapped)
+        if normalized:
+            explicit.add(normalized)
+    return explicit
+
+
+def _strip_workspace_prefixes(
+    text: str,
+    workspace_root: Path,
+    sandbox_root: Path,
+) -> str:
+    cleaned = text
+    prefixes: list[str] = []
+    for root in (sandbox_root, workspace_root):
+        for candidate in (root, root.resolve()):
+            posix = candidate.as_posix().rstrip("/")
+            if posix and posix not in prefixes:
+                prefixes.append(posix)
+    prefixes.sort(key=len, reverse=True)
+    for prefix in prefixes:
+        cleaned = cleaned.replace(prefix + "/", "")
+    return cleaned
+
+
+def _text_mentions_path(
+    text: str,
+    rel: str,
+    kind: _TempArtifactKind,
+    *,
+    allow_stem_match: bool,
+    referrer_rel: str | None = None,
+) -> bool:
+    if not text:
+        return False
+    normalized = _normalize_rel_path(rel)
+    path = PurePosixPath(normalized)
+    name = path.name
+    path_tokens: list[str] = [normalized, f"/{normalized}", name]
+    if referrer_rel is not None:
+        referrer_dir = posixpath.dirname(_normalize_rel_path(referrer_rel)) or "."
+        rel_from_referrer = posixpath.relpath(normalized, referrer_dir).replace("\\", "/")
+        if rel_from_referrer not in path_tokens:
+            path_tokens.append(rel_from_referrer)
+    for token in path_tokens:
+        token_re = re.compile(
+            rf"(?:(?<![A-Za-z0-9_./-])|(?<![A-Za-z0-9_.-])\./){re.escape(token)}"
+            rf"(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_-])",
+            re.IGNORECASE,
+        )
+        if token_re.search(text):
+            return True
+    if (
+        allow_stem_match
+        and kind == "scratch_script"
+        and path.stem.lower() not in _HYGIENE_EXACT_SCRATCH_STEMS
+    ):
+        stem_re = re.compile(
+            rf"(?<![A-Za-z0-9_]){re.escape(path.stem)}(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        )
+        if stem_re.search(text):
+            return True
+    return False
+
+
+def _read_sandbox_text_for_ref_scan(ws: Path, normalized: str) -> str | None:
+    rel_posix = PurePosixPath(normalized)
+    if rel_posix.is_absolute() or ".." in rel_posix.parts:
+        return None
+    target = ws / normalized
+    try:
+        parent_resolved = target.parent.resolve()
+        if parent_resolved != target.parent or not parent_resolved.is_relative_to(ws):
+            return None
+        if not target.is_file() or target.is_symlink():
+            return None
+        if target.stat().st_size > _HYGIENE_MAX_REF_SCAN_BYTES:
+            return None
+        raw_bytes = target.read_bytes()
+        if b"\x00" in raw_bytes:
+            return None
+        return raw_bytes.decode("utf-8")
+    except (OSError, RuntimeError, UnicodeDecodeError):
+        return None
+
+
+def _find_removable_self_created_temp_files(
+    handle: SandboxHandle,
+    baseline: SandboxBaseline,
+    *,
+    changed_paths: Sequence[str],
+    hygiene_forbidden: Sequence[str],
+    hygiene_locked_paths: Sequence[str],
+    explicit_paths: set[str],
+    task_text: str,
+) -> list[str]:
+    """Identify newly created, unrequested, unreferenced temp/summary files safe to remove."""
+    if handle.workspace_path.is_symlink():
+        return []
+    forbidden_policy = WorkspacePolicy(forbidden_write_scope=list(hygiene_forbidden))
+    locked_exact = {_normalize_rel_path(p) for p in hygiene_locked_paths if p.strip()}
+    normalized_changed = sorted(
+        {normalized for raw in changed_paths if (normalized := _normalize_rel_path(raw))}
+    )
+    newly_created = _newly_created_paths(handle, baseline, normalized_changed)
+    candidates: dict[str, _TempArtifactKind] = {}
+    for normalized in normalized_changed:
+        if normalized not in newly_created:
+            continue
+        if normalized in locked_exact or forbidden_policy.forbidden_match(normalized) is not None:
+            continue
+        kind = _classify_self_created_temp_artifact(normalized)
+        if kind is None:
+            continue
+        candidates[normalized] = kind
+    if not candidates:
+        return []
+
+    remaining: dict[str, _TempArtifactKind] = {}
+    protected_queue: list[str] = [p for p in normalized_changed if p not in candidates]
+    for rel, kind in sorted(candidates.items()):
+        if rel in explicit_paths or _text_mentions_path(
+            task_text, rel, kind, allow_stem_match=True
+        ):
+            protected_queue.append(rel)
+        else:
+            remaining[rel] = kind
+
+    ws = handle.workspace_path.resolve()
+    scanned: set[str] = set()
+    while protected_queue and remaining:
+        referrer_rel = protected_queue.pop()
+        if referrer_rel in scanned:
+            continue
+        scanned.add(referrer_rel)
+        referrer_text = _read_sandbox_text_for_ref_scan(ws, referrer_rel)
+        if not referrer_text:
+            continue
+        promoted = [
+            rel
+            for rel, kind in remaining.items()
+            if _text_mentions_path(
+                referrer_text,
+                rel,
+                kind,
+                allow_stem_match=PurePosixPath(rel).suffix.lower() in _HYGIENE_CODE_REF_SUFFIXES,
+                referrer_rel=referrer_rel,
+            )
+        ]
+        for rel in promoted:
+            remaining.pop(rel, None)
+            protected_queue.append(rel)
+    return sorted(remaining)
+
+
+def _clean_self_created_temp_files(
+    handle: SandboxHandle,
+    baseline: SandboxBaseline,
+    *,
+    removable_paths: Sequence[str],
+) -> list[str]:
+    """Deterministically remove safe self-created temporary notes/scripts under relaxed scope."""
+    if handle.workspace_path.is_symlink() or not removable_paths:
+        return []
+
+    ws = handle.workspace_path.resolve()
+    preexisting_dirs = set(baseline.preexisting_dirs or ())
+    removed: list[str] = []
+    for rel in sorted(set(removable_paths)):
+        target = ws / rel
+        try:
+            parent_resolved = target.parent.resolve()
+            if parent_resolved != target.parent or not parent_resolved.is_relative_to(ws):
+                continue
+            if target.is_symlink() or not target.is_file():
+                continue
+            target.unlink()
+            if handle.is_git_worktree:
+                subprocess.run(
+                    [
+                        "git",
+                        "--literal-pathspecs",
+                        "rm",
+                        "-f",
+                        "--cached",
+                        "--ignore-unmatch",
+                        "--",
+                        rel,
+                    ],
+                    cwd=str(ws),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+        except (OSError, RuntimeError):
+            continue
+        removed.append(rel)
+        if baseline.preexisting_dirs is not None and not any(
+            part in _HYGIENE_WALK_SKIP_DIRS for part in Path(rel).parts[:-1]
+        ):
+            for parent in target.parents:
+                if parent == ws or parent.relative_to(ws).as_posix() in preexisting_dirs:
+                    break
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+    return removed
 
 
 def _format_investigation_report(brief: EvidenceBrief) -> str:
@@ -2921,28 +3317,6 @@ class CraftStage:
             )
             return {"craft_diff": diff, "route": "clean"}
 
-        scope_guidance = (
-            "without changing runtime behavior or touching files outside scope."
-            if strict_scope
-            else (
-                "and remove leftover temporary/debug/backup files (e.g. `*.backup`, scratch "
-                "scripts) without changing runtime behavior or touching forbidden_globs."
-            )
-        )
-        system_prompt = _compose_system_prompt(
-            f"You are Hephaestus (Diff Hygiene Pass). Clean AI slop and redundant comments in "
-            f"the current diff {scope_guidance} "
-            "If the diff is already clean and concise, finish in 1 step with zero edits.",
-            skill_refs,
-        )
-        scope_header = "Authorized write_scope" if strict_scope else "Suggested focus scope"
-        user_prompt = _remap_host_workspace_paths(
-            f"{scope_header}: {json.dumps(sketch.write_scope)}\n"
-            f"Inspect and clean only the diff below:\n```diff\n"
-            f"{_trim_output(diff, _MAX_DIFF_PROMPT_CHARS)}\n```",
-            self.workspace_root,
-            handle.workspace_path,
-        )
         persisted_red = self._load_persisted(run_id).get("red_test_receipt")
         hygiene_locked_paths = (
             [
@@ -2955,6 +3329,92 @@ class CraftStage:
             else []
         )
         hygiene_forbidden = list(dict.fromkeys([*sketch.forbidden_globs, *hygiene_locked_paths]))
+
+        new_paths: list[str] = []
+        suspect_temp_paths: list[str] = []
+        explicit_paths: set[str] = set()
+        task_text = ""
+        if not strict_scope:
+            brief = self._hydrate_model(run_id, state, "evidence_brief", EvidenceBrief)
+            raw_input = state.get("raw_input")
+            task_parts = [
+                raw_input if isinstance(raw_input, str) else "",
+                *self._recorded_clarifications(run_id),
+                *sketch.verification_plan,
+            ]
+            task_text = _strip_workspace_prefixes(
+                "\n".join(part for part in task_parts if part),
+                self.workspace_root,
+                handle.workspace_path,
+            )
+            explicit_entries: list[str] = list(sketch.write_scope)
+            if brief is not None:
+                explicit_entries.extend(brief.candidate_files)
+            explicit_paths = _extract_explicit_file_paths(
+                explicit_entries,
+                self.workspace_root,
+                handle.workspace_path,
+            )
+            initial_changed = collect_sandbox_changes(handle, baseline)
+            new_paths = sorted(_newly_created_paths(handle, baseline, initial_changed))
+            suspect_temp_paths = _find_removable_self_created_temp_files(
+                handle,
+                baseline,
+                changed_paths=initial_changed,
+                hygiene_forbidden=hygiene_forbidden,
+                hygiene_locked_paths=hygiene_locked_paths,
+                explicit_paths=explicit_paths,
+                task_text=task_text,
+            )
+
+        scope_guidance = (
+            "without changing runtime behavior or touching files outside scope."
+            if strict_scope
+            else (
+                "and remove self-created temporary notes/summary reports (e.g. "
+                "`IMPLEMENTATION_SUMMARY.md`, `CHANGES.md`, `NOTES.md`, `SUMMARY.md` when not "
+                "requested by the task or preexisting in the repo) and leftover temporary/debug/"
+                "backup scripts or copies (e.g. `temp_*.py`, `debug_*.py`, `scratch_*.py`, "
+                "`*.bak`, `*.orig`, `*.backup`) without changing runtime behavior, deleting "
+                "legitimate task-requested docs/tests/code files, or touching forbidden_globs "
+                "or locked test files."
+            )
+        )
+        completion_guidance = (
+            "Remove any unrequested self-created temporary/summary files listed below before "
+            "finishing; otherwise if the diff is already clean and concise, finish in 1 step "
+            "with zero edits."
+            if suspect_temp_paths
+            else "If the diff is already clean and concise, finish in 1 step with zero edits."
+        )
+        system_prompt = _compose_system_prompt(
+            f"You are Hephaestus (Diff Hygiene Pass). Clean AI slop and redundant comments in "
+            f"the current diff {scope_guidance} {completion_guidance}",
+            skill_refs,
+        )
+        scope_header = "Authorized write_scope" if strict_scope else "Suggested focus scope"
+        prompt_lines = [f"{scope_header}: {json.dumps(sketch.write_scope)}"]
+        if not strict_scope and new_paths:
+            prompt_lines.append(f"Newly created files in sandbox: {json.dumps(new_paths)}")
+        if not strict_scope and suspect_temp_paths:
+            prompt_lines.append(
+                "Suspected self-created temporary/summary files to remove "
+                f"(unless explicitly required by the task): {json.dumps(suspect_temp_paths)}"
+            )
+        if hygiene_locked_paths:
+            prompt_lines.append(
+                "Locked immutable files (DO NOT modify or delete): "
+                f"{json.dumps(hygiene_locked_paths)}"
+            )
+        prompt_lines.append(
+            f"Inspect and clean only the diff below:\n```diff\n"
+            f"{_trim_output(diff, _MAX_DIFF_PROMPT_CHARS)}\n```"
+        )
+        user_prompt = _remap_host_workspace_paths(
+            "\n".join(prompt_lines),
+            self.workspace_root,
+            handle.workspace_path,
+        )
         self._run_worker_turn(
             run_id=run_id,
             node_name=node_name,
@@ -2969,11 +3429,58 @@ class CraftStage:
             max_steps=max_steps,
             trace_name="hygiene",
         )
-        clean_ephemeral_artifacts(
+        post_changed = collect_sandbox_changes(handle, baseline)
+        cleaned_self_created: list[str] = []
+        protected_for_ephemeral: set[str] = set()
+        if not strict_scope:
+            removable_self_created = _find_removable_self_created_temp_files(
+                handle,
+                baseline,
+                changed_paths=post_changed,
+                hygiene_forbidden=hygiene_forbidden,
+                hygiene_locked_paths=hygiene_locked_paths,
+                explicit_paths=explicit_paths,
+                task_text=task_text,
+            )
+            removable_set = set(removable_self_created)
+            protected_for_ephemeral = {
+                normalized
+                for rel in post_changed
+                if (normalized := _normalize_rel_path(rel)) and normalized not in removable_set
+            }
+            cleaned_self_created = _clean_self_created_temp_files(
+                handle,
+                baseline,
+                removable_paths=removable_self_created,
+            )
+        else:
+            forbidden_policy = WorkspacePolicy(forbidden_write_scope=list(hygiene_forbidden))
+            locked_exact = {_normalize_rel_path(p) for p in hygiene_locked_paths if p.strip()}
+            protected_for_ephemeral = {
+                normalized
+                for rel in post_changed
+                if (normalized := _normalize_rel_path(rel))
+                and (
+                    normalized in locked_exact
+                    or forbidden_policy.forbidden_match(normalized) is not None
+                )
+            }
+        cleanup_baseline = (
+            replace(
+                baseline,
+                preexisting_ephemeral=tuple(
+                    sorted(set(baseline.preexisting_ephemeral) | protected_for_ephemeral)
+                ),
+            )
+            if protected_for_ephemeral
+            else baseline
+        )
+        cleaned_ephemeral = clean_ephemeral_artifacts(
             handle,
-            baseline,
+            cleanup_baseline,
             write_scope=sketch.write_scope if strict_scope else None,
         )
+        cleaned_temp_paths = sorted(set(cleaned_ephemeral) | set(cleaned_self_created))
         gate_result = run_diff_gate(
             handle,
             baseline,
@@ -3007,6 +3514,7 @@ class CraftStage:
             payload={
                 "skipped": False,
                 "changed_paths": list(gate_result.changed_paths),
+                "cleaned_temp_paths": cleaned_temp_paths,
                 "diff_bytes": len(updated_diff.encode("utf-8")),
             },
         )
