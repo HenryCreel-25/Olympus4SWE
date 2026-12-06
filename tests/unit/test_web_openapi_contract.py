@@ -26,6 +26,10 @@ EXPECTED_COMMANDS = {
     "promote_to_execute",
     "request_revision",
     "reopen_run",
+    "ask_and_repair",
+    "select_direction",
+    "dispose_dissent",
+    "add_option",
 }
 
 
@@ -52,7 +56,9 @@ def test_openapi_projection_and_command_contracts_are_concrete() -> None:
         "pending_resynthesis",
         "resynthesis_error",
         "clarification_notes",
+        "deliberation",
     } <= set(projection["properties"])
+    assert "DeliberationView" in components
     assert "ClarificationNoteView" in components
 
     command = schema["paths"]["/api/runs/{run_id}/command"]["post"]

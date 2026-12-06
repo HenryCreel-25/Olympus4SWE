@@ -16,13 +16,23 @@ from pydantic import (
     SerializerFunctionWrapHandler,
     field_validator,
     model_serializer,
+    model_validator,
 )
 
 from olympus.core.contracts import (
     AcceptanceCheck,
+    CodeConflictItem,
+    CritiqueNote,
+    DeliberationChoice,
     DesignSpec,
+    DirectionDecision,
+    DissentDisposition,
+    DissentDispositionRecord,
+    DivergencePoint,
     GoalSpec,
+    OptionRevision,
     ProviderTimeoutRetry,
+    RepoContextBrief,
     ReviewVerdict,
     RunEvent,
     TaskPlan,
@@ -391,6 +401,69 @@ class PromoteToExecuteCommand(_CommandBase):
     max_llm_calls: int | None = Field(default=None, ge=1)
 
 
+class AskAndRepairCommand(_CommandBase):
+    action: Literal["ask_and_repair"]
+    stage: Literal["align_deliberation", "design_deliberation", "design_spec"] = (
+        "design_deliberation"
+    )
+    target_id: str | None = None
+    message: str = Field(min_length=1)
+
+    @field_validator("message")
+    @classmethod
+    def _validate_message(cls, value: str) -> str:
+        return _strip_non_empty(value)
+
+
+class SelectDirectionCommand(_CommandBase):
+    action: Literal["select_direction"]
+    selected_option_id: str = Field(min_length=1)
+    absorbed_points: list[str] = Field(default_factory=list)
+    instructions: str = ""
+    dissent_dispositions: list[DissentDispositionRecord] = Field(default_factory=list)
+
+    @field_validator("selected_option_id")
+    @classmethod
+    def _validate_selected_option_id(cls, value: str) -> str:
+        return _strip_non_empty(value)
+
+
+class DisposeDissentCommand(_CommandBase):
+    action: Literal["dispose_dissent"]
+    dispositions: list[DissentDispositionRecord] = Field(default_factory=list)
+    challenge_id: str | None = None
+    note_id: str | None = None
+    disposition: DissentDisposition | None = None
+    reason: str = ""
+
+    @model_validator(mode="after")
+    def _normalize_dispositions(self) -> DisposeDissentCommand:
+        target = (self.challenge_id or self.note_id or "").strip()
+        if not self.dispositions and target and self.disposition is not None:
+            cleaned_reason = _strip_non_empty(self.reason)
+            self.dispositions = [
+                DissentDispositionRecord(
+                    challenge_id=target,
+                    disposition=self.disposition,
+                    reason=cleaned_reason,
+                )
+            ]
+        if not self.dispositions:
+            raise ValueError("dispose_dissent requires dispositions or target+disposition+reason")
+        return self
+
+
+class AddOptionCommand(_CommandBase):
+    action: Literal["add_option"]
+    constraint_description: str = Field(min_length=1)
+    option_id: str | None = None
+
+    @field_validator("constraint_description")
+    @classmethod
+    def _validate_constraint_description(cls, value: str) -> str:
+        return _strip_non_empty(value)
+
+
 CommandRequest = Annotated[
     PauseCommand
     | ResumeCommand
@@ -404,7 +477,11 @@ CommandRequest = Annotated[
     | RetryWorkflowCommand
     | PromoteToExecuteCommand
     | RequestRevisionCommand
-    | ReopenRunCommand,
+    | ReopenRunCommand
+    | AskAndRepairCommand
+    | SelectDirectionCommand
+    | DisposeDissentCommand
+    | AddOptionCommand,
     Field(discriminator="action"),
 ]
 
@@ -434,6 +511,11 @@ class CommandResult(StrictModel):
     workflow: WorkflowRunResult | str | None = None
     budget_max_calls: int | None = None
     deduplicated: bool | None = None
+    selected_option_id: str | None = None
+    decision_id: str | None = None
+    option_id: str | None = None
+    repair_round_id: str | None = None
+    stage: str | None = None
 
     @model_serializer(mode="wrap")
     def _serialize_present_fields(
@@ -893,6 +975,85 @@ class ClarificationNoteView(StrictModel):
     consumed: bool
 
 
+class DeliberationInterjectionView(StrictModel):
+    stage: str
+    target_id: str | None = None
+    message: str
+    repair_round_id: str | None = None
+    actor: str = "human"
+    created_at: str | None = None
+
+
+class DeliberationStage1View(StrictModel):
+    choices: list[DeliberationChoice] = Field(default_factory=list)
+    code_conflicts: list[CodeConflictItem] = Field(default_factory=list)
+    blocking_notes: list[CritiqueNote] = Field(default_factory=list)
+    merged_notes: list[CritiqueNote] = Field(default_factory=list)
+    interjections: list[DeliberationInterjectionView] = Field(default_factory=list)
+    suppressed_duplicates: int = 0
+    unresolved_blocking_ids: list[str] = Field(default_factory=list)
+
+
+class DeliberationRoundView(StrictModel):
+    stage: str
+    round_index: int
+    trigger: str
+    status: Literal["started", "completed"] = "completed"
+    target_id: str | None = None
+    started_at: str | None = None
+    completed_at: str | None = None
+
+
+class DeliberationOptionView(StrictModel):
+    option_id: str
+    constraint_axis: str
+    custom_constraint: str | None = None
+    summary: str
+    target_paths: list[str]
+    key_seams: list[str] = Field(default_factory=list)
+    assumptions: list[str] = Field(default_factory=list)
+    tradeoffs: list[str] = Field(default_factory=list)
+    estimated_blast_radius: str = "medium"
+    revision_index: int = 0
+    near_duplicate_warning: str | None = None
+    invalidated: bool = False
+    invalidated_reason: str | None = None
+    model: str | None = None
+    revisions: list[OptionRevision] = Field(default_factory=list)
+
+
+class DeliberationChallengeView(StrictModel):
+    challenge_id: str
+    target_option_id: str
+    kind: Literal["fact_verification", "risk"]
+    severity: str
+    summary: str
+    evidence_refs: list[str] = Field(default_factory=list)
+    fact_verified: bool = False
+    affected_premise: str | None = None
+    resolved: bool = False
+    disposition: DissentDisposition | None = None
+    resolution_note: str | None = None
+
+
+class DeliberationStage2View(StrictModel):
+    spec_id: str | None = None
+    spec_hash: str | None = None
+    repo_facts: RepoContextBrief | None = None
+    rounds: list[DeliberationRoundView] = Field(default_factory=list)
+    options: list[DeliberationOptionView] = Field(default_factory=list)
+    challenges: list[DeliberationChallengeView] = Field(default_factory=list)
+    divergences: list[DivergencePoint] = Field(default_factory=list)
+    interjections: list[DeliberationInterjectionView] = Field(default_factory=list)
+    decision: DirectionDecision | None = None
+    unresolved_blocking_ids: list[str] = Field(default_factory=list)
+
+
+class DeliberationView(StrictModel):
+    stage1: DeliberationStage1View | None = None
+    stage2: DeliberationStage2View | None = None
+
+
 class RunProjection(StrictModel):
     run_id: str
     title: str
@@ -920,6 +1081,7 @@ class RunProjection(StrictModel):
     pending_resynthesis: bool = False
     resynthesis_error: str | None = None
     clarification_notes: list[ClarificationNoteView] = Field(default_factory=list)
+    deliberation: DeliberationView | None = None
     spec: GoalSpec | None = None
     design: DesignSpec | None = None
     plan: TaskPlan | None = None
@@ -1013,10 +1175,12 @@ __all__ = [
     "AcceptRiskCommand",
     "ActivityFrame",
     "ActivityPreviews",
+    "AddOptionCommand",
     "ApprovalReview",
     "ApproveDesignCommand",
     "ApprovePlanCommand",
     "ApproveSpecCommand",
+    "AskAndRepairCommand",
     "AttemptArtifactsResponse",
     "BallHolder",
     "BudgetSummary",
@@ -1032,10 +1196,18 @@ __all__ = [
     "DagEdge",
     "DagNode",
     "DagView",
+    "DeliberationChallengeView",
+    "DeliberationInterjectionView",
+    "DeliberationOptionView",
+    "DeliberationRoundView",
+    "DeliberationStage1View",
+    "DeliberationStage2View",
+    "DeliberationView",
     "DeliveryAcceptance",
     "DeleteWorkspaceResponse",
     "DemoPreset",
     "DemosResponse",
+    "DisposeDissentCommand",
     "ErrorResponse",
     "EventsResponse",
     "FilesystemBrowseEntry",
@@ -1071,6 +1243,7 @@ __all__ = [
     "RunSummary",
     "SeatState",
     "SeedDemoResponse",
+    "SelectDirectionCommand",
     "StagePipelineItem",
     "SwimlaneRow",
     "TaskType",

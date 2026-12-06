@@ -25,7 +25,7 @@ from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import olympus.web.acceptance as delivery_review
-from olympus.core.contracts import ApprovalTarget, new_id
+from olympus.core.contracts import ApprovalTarget, DissentDispositionRecord, new_id, utc_now
 from olympus.core.control import RunControl, has_unfulfilled_revision
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
 from olympus.graph.loader import load_workflow
@@ -299,9 +299,14 @@ class AriadneApp:
         )
         self._retry_guard = threading.Lock()
         self._retry_locks: dict[str, threading.Lock] = {}
+        self._deliberation_locks: dict[str, threading.Lock] = {}
         self._clone_locks: dict[str, threading.Lock] = {}
         self.default_workspace_id: str | None = None
         self.ensure_default_workspace()
+
+    def _deliberation_lock_for(self, run_id: str) -> threading.Lock:
+        with self._retry_guard:
+            return self._deliberation_locks.setdefault(run_id, threading.Lock())
 
     def _clone_lock_for(self, key: str) -> threading.Lock:
         with self._retry_guard:
@@ -1069,6 +1074,122 @@ class AriadneApp:
                 sync=sync_flag,
                 actor=actor,
             )
+        elif action in ("ask_and_repair", "dispose_dissent", "select_direction", "add_option"):
+            cmd_payload = {
+                key: value
+                for key, value in body.items()
+                if key not in ("operation_id", "actor", "expected_state_revision", "target_hash")
+                and not (key == "auto_advance" and auto_advance)
+                and not (key == "sync" and not sync_flag)
+            }
+            # Serialize all deliberation mutations per run_id (and idempotent retries per
+            # operation_id) so distinct operation_ids cannot interleave reads/writes on
+            # deliberation-design.json.
+            with self._deliberation_lock_for(run_id), self._retry_lock_for(operation_id):
+                replay = self.store.lookup_command(
+                    operation_id=operation_id,
+                    run_id=run_id,
+                    action=action,
+                    payload=cmd_payload,
+                )
+                if replay is not None:
+                    cmd_result = replay
+                else:
+                    if self.supervisor.is_running(run_id):
+                        raise ConcurrencyConflictError(
+                            f"Run {run_id} has an active workflow turn in progress; "
+                            f"wait for pause before running '{action}'."
+                        )
+                    effective_expected_rev = (
+                        int(expected_rev_raw)
+                        if expected_rev_raw is not None
+                        else int(self.store.get_run(run_id)["state_revision"])
+                    )
+                    pre_snap = self.store.get_run(
+                        run_id, expected_revision=effective_expected_rev
+                    )
+                    pre_rev = int(pre_snap["state_revision"])
+                    if action == "ask_and_repair":
+                        raw_result = self.supervisor.execute_ask_and_repair(
+                            run_id,
+                            stage=str(body.get("stage") or "design_deliberation"),
+                            target_id=body.get("target_id"),
+                            message=str(body.get("message") or ""),
+                            actor=actor,
+                            expected_revision=effective_expected_rev,
+                        )
+                    elif action == "dispose_dissent":
+                        raw_items = body.get("dispositions") or []
+                        cid = body.get("challenge_id") or body.get("note_id")
+                        if not raw_items and cid:
+                            raw_items = [
+                                {
+                                    "challenge_id": str(cid).strip(),
+                                    "disposition": body.get("disposition"),
+                                    "reason": str(body.get("reason") or "").strip(),
+                                }
+                            ]
+                        raw_disps = [
+                            DissentDispositionRecord.model_validate(item) for item in raw_items
+                        ]
+                        raw_result = self.supervisor.execute_dispose_dissent(
+                            run_id,
+                            dispositions=raw_disps,
+                            actor=actor,
+                            expected_revision=effective_expected_rev,
+                        )
+                    elif action == "select_direction":
+                        raw_disps = [
+                            DissentDispositionRecord.model_validate(item)
+                            for item in (body.get("dissent_dispositions") or [])
+                        ]
+                        raw_result = self.supervisor.execute_select_direction(
+                            run_id,
+                            selected_option_id=str(body.get("selected_option_id") or ""),
+                            absorbed_points=list(body.get("absorbed_points") or []),
+                            instructions=str(body.get("instructions") or ""),
+                            dissent_dispositions=raw_disps,
+                            actor=actor,
+                            expected_revision=effective_expected_rev,
+                        )
+                    else:
+                        raw_result = self.supervisor.execute_add_option(
+                            run_id,
+                            constraint_description=str(body.get("constraint_description") or ""),
+                            option_id=body.get("option_id"),
+                            actor=actor,
+                            expected_revision=effective_expected_rev,
+                        )
+                    # Stage 1 / design_spec persist via save_spec/save_design (bumping
+                    # state_revision already); Stage 2 deliberation writes only append events,
+                    # so advance state_revision atomically alongside recording the command row.
+                    state_already_bumped = int(raw_result["state_revision"]) != pre_rev
+                    tx_expected_rev = (
+                        int(raw_result["state_revision"]) if state_already_bumped else pre_rev
+                    )
+
+                    def _record_deliberation_command(
+                        conn: sqlite3.Connection, cur_rev: int
+                    ) -> dict[str, Any]:
+                        if not state_already_bumped:
+                            new_rev = cur_rev + 1
+                            conn.execute(
+                                "UPDATE runs SET state_revision = ?, updated_at = ? "
+                                "WHERE run_id = ?",
+                                (new_rev, utc_now().isoformat(), run_id),
+                            )
+                            return {**raw_result, "state_revision": new_rev}
+                        return raw_result
+
+                    cmd_result = self.store.apply_idempotent_command(
+                        operation_id=operation_id,
+                        run_id=run_id,
+                        actor=actor,
+                        action=action,
+                        expected_state_revision=tx_expected_rev,
+                        payload=cmd_payload,
+                        handler=_record_deliberation_command,
+                    )
         else:
             raise ValueError(f"Unsupported HITL action: {action}")
 
@@ -1079,6 +1200,7 @@ class AriadneApp:
                 "approve_spec",
                 "approve_design",
                 "approve_plan",
+                "select_direction",
                 "promote_to_execute",
                 "retry_task",
                 "resume",

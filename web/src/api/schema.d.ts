@@ -379,6 +379,36 @@ export interface components {
             outcome: string;
             pattern: components["schemas"]["EarsPattern"];
         };
+        /** AddOptionCommand */
+        AddOptionCommand: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "add_option";
+            /** Actor */
+            actor?: string | null;
+            /**
+             * Auto Advance
+             * @default true
+             */
+            auto_advance: boolean;
+            /** Constraint Description */
+            constraint_description: string;
+            /** Expected State Revision */
+            expected_state_revision?: number | null;
+            /** Operation Id */
+            operation_id?: string | null;
+            /** Option Id */
+            option_id?: string | null;
+            /**
+             * Sync
+             * @default false
+             */
+            sync: boolean;
+            /** Target Hash */
+            target_hash?: string | null;
+        };
         /** AmbiguityItem */
         AmbiguityItem: {
             /** Answer */
@@ -515,6 +545,42 @@ export interface components {
             /** Target Hash */
             target_hash?: string | null;
         };
+        /** AskAndRepairCommand */
+        AskAndRepairCommand: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "ask_and_repair";
+            /** Actor */
+            actor?: string | null;
+            /**
+             * Auto Advance
+             * @default true
+             */
+            auto_advance: boolean;
+            /** Expected State Revision */
+            expected_state_revision?: number | null;
+            /** Message */
+            message: string;
+            /** Operation Id */
+            operation_id?: string | null;
+            /**
+             * Stage
+             * @default design_deliberation
+             * @enum {string}
+             */
+            stage: "align_deliberation" | "design_deliberation" | "design_spec";
+            /**
+             * Sync
+             * @default false
+             */
+            sync: boolean;
+            /** Target Hash */
+            target_hash?: string | null;
+            /** Target Id */
+            target_id?: string | null;
+        };
         /** AttemptArtifactsResponse */
         AttemptArtifactsResponse: {
             artifacts: components["schemas"]["RecordedAttemptArtifacts"];
@@ -563,6 +629,26 @@ export interface components {
             total_tokens: number;
             /** Unknown Outcome Calls */
             unknown_outcome_calls: number;
+        };
+        /** ChallengeResponse */
+        ChallengeResponse: {
+            /** Challenge Id */
+            challenge_id: string;
+            /**
+             * Claimed Tradeoff
+             * @default
+             */
+            claimed_tradeoff: string;
+            /**
+             * Decision
+             * @enum {string}
+             */
+            decision: "revised" | "accepted_tradeoff";
+            /**
+             * Diff Summary
+             * @default
+             */
+            diff_summary: string;
         };
         /**
          * CheckKind
@@ -631,6 +717,20 @@ export interface components {
             parent_dir: string;
             /** Remote Url */
             remote_url: string;
+        };
+        /** CodeConflictItem */
+        CodeConflictItem: {
+            /**
+             * Blocking
+             * @default false
+             */
+            blocking: boolean;
+            /** Conflict Id */
+            conflict_id: string;
+            /** Evidence Refs */
+            evidence_refs: string[];
+            /** Summary */
+            summary: string;
         };
         /** CommandResponse */
         CommandResponse: {
@@ -923,6 +1023,188 @@ export interface components {
             /** Workspace Id */
             workspace_id: string;
         };
+        /** DeliberationChallengeView */
+        DeliberationChallengeView: {
+            /** Affected Premise */
+            affected_premise?: string | null;
+            /** Challenge Id */
+            challenge_id: string;
+            /** Disposition */
+            disposition?: ("adopt" | "accept_risk" | "defer_out_of_scope") | null;
+            /** Evidence Refs */
+            evidence_refs?: string[];
+            /**
+             * Fact Verified
+             * @default false
+             */
+            fact_verified: boolean;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "fact_verification" | "risk";
+            /** Resolution Note */
+            resolution_note?: string | null;
+            /**
+             * Resolved
+             * @default false
+             */
+            resolved: boolean;
+            /** Severity */
+            severity: string;
+            /** Summary */
+            summary: string;
+            /** Target Option Id */
+            target_option_id: string;
+        };
+        /** DeliberationChoice */
+        DeliberationChoice: {
+            /**
+             * Blocking
+             * @default true
+             */
+            blocking: boolean;
+            /** Choice Id */
+            choice_id: string;
+            /** Options */
+            options?: string[];
+            /** Question */
+            question: string;
+            /** Recommended Default */
+            recommended_default?: string | null;
+            /**
+             * Why It Matters
+             * @default
+             */
+            why_it_matters: string;
+        };
+        /** DeliberationInterjectionView */
+        DeliberationInterjectionView: {
+            /**
+             * Actor
+             * @default human
+             */
+            actor: string;
+            /** Created At */
+            created_at?: string | null;
+            /** Message */
+            message: string;
+            /** Repair Round Id */
+            repair_round_id?: string | null;
+            /** Stage */
+            stage: string;
+            /** Target Id */
+            target_id?: string | null;
+        };
+        /** DeliberationOptionView */
+        DeliberationOptionView: {
+            /** Assumptions */
+            assumptions?: string[];
+            /** Constraint Axis */
+            constraint_axis: string;
+            /** Custom Constraint */
+            custom_constraint?: string | null;
+            /**
+             * Estimated Blast Radius
+             * @default medium
+             */
+            estimated_blast_radius: string;
+            /**
+             * Invalidated
+             * @default false
+             */
+            invalidated: boolean;
+            /** Invalidated Reason */
+            invalidated_reason?: string | null;
+            /** Key Seams */
+            key_seams?: string[];
+            /** Model */
+            model?: string | null;
+            /** Near Duplicate Warning */
+            near_duplicate_warning?: string | null;
+            /** Option Id */
+            option_id: string;
+            /**
+             * Revision Index
+             * @default 0
+             */
+            revision_index: number;
+            /** Revisions */
+            revisions?: components["schemas"]["OptionRevision"][];
+            /** Summary */
+            summary: string;
+            /** Target Paths */
+            target_paths: string[];
+            /** Tradeoffs */
+            tradeoffs?: string[];
+        };
+        /** DeliberationRoundView */
+        DeliberationRoundView: {
+            /** Completed At */
+            completed_at?: string | null;
+            /** Round Index */
+            round_index: number;
+            /** Stage */
+            stage: string;
+            /** Started At */
+            started_at?: string | null;
+            /**
+             * Status
+             * @default completed
+             * @enum {string}
+             */
+            status: "started" | "completed";
+            /** Target Id */
+            target_id?: string | null;
+            /** Trigger */
+            trigger: string;
+        };
+        /** DeliberationStage1View */
+        DeliberationStage1View: {
+            /** Blocking Notes */
+            blocking_notes?: components["schemas"]["CritiqueNote"][];
+            /** Choices */
+            choices?: components["schemas"]["DeliberationChoice"][];
+            /** Code Conflicts */
+            code_conflicts?: components["schemas"]["CodeConflictItem"][];
+            /** Interjections */
+            interjections?: components["schemas"]["DeliberationInterjectionView"][];
+            /** Merged Notes */
+            merged_notes?: components["schemas"]["CritiqueNote"][];
+            /**
+             * Suppressed Duplicates
+             * @default 0
+             */
+            suppressed_duplicates: number;
+            /** Unresolved Blocking Ids */
+            unresolved_blocking_ids?: string[];
+        };
+        /** DeliberationStage2View */
+        DeliberationStage2View: {
+            /** Challenges */
+            challenges?: components["schemas"]["DeliberationChallengeView"][];
+            decision?: components["schemas"]["DirectionDecision"] | null;
+            /** Divergences */
+            divergences?: components["schemas"]["DivergencePoint"][];
+            /** Interjections */
+            interjections?: components["schemas"]["DeliberationInterjectionView"][];
+            /** Options */
+            options?: components["schemas"]["DeliberationOptionView"][];
+            repo_facts?: components["schemas"]["RepoContextBrief"] | null;
+            /** Rounds */
+            rounds?: components["schemas"]["DeliberationRoundView"][];
+            /** Spec Hash */
+            spec_hash?: string | null;
+            /** Spec Id */
+            spec_id?: string | null;
+            /** Unresolved Blocking Ids */
+            unresolved_blocking_ids?: string[];
+        };
+        /** DeliberationView */
+        DeliberationView: {
+            stage1?: components["schemas"]["DeliberationStage1View"] | null;
+            stage2?: components["schemas"]["DeliberationStage2View"] | null;
+        };
         /**
          * DeliverableKind
          * @enum {string}
@@ -1113,6 +1395,91 @@ export interface components {
              * @enum {string}
              */
             impact: "existing_system" | "deployment" | "rollback";
+        };
+        /** DirectionDecision */
+        DirectionDecision: {
+            /** Absorbed Points */
+            absorbed_points?: string[];
+            /**
+             * Content Hash
+             * @default
+             */
+            content_hash: string;
+            /** Decision Id */
+            decision_id?: string;
+            /** Dissent Dispositions */
+            dissent_dispositions?: components["schemas"]["DissentDispositionRecord"][];
+            /**
+             * Instructions
+             * @default
+             */
+            instructions: string;
+            /** Selected Option Id */
+            selected_option_id: string;
+            /** Spec Hash */
+            spec_hash: string;
+        };
+        /** DisposeDissentCommand */
+        DisposeDissentCommand: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "dispose_dissent";
+            /** Actor */
+            actor?: string | null;
+            /**
+             * Auto Advance
+             * @default true
+             */
+            auto_advance: boolean;
+            /** Challenge Id */
+            challenge_id?: string | null;
+            /** Disposition */
+            disposition?: ("adopt" | "accept_risk" | "defer_out_of_scope") | null;
+            /** Dispositions */
+            dispositions?: components["schemas"]["DissentDispositionRecord"][];
+            /** Expected State Revision */
+            expected_state_revision?: number | null;
+            /** Note Id */
+            note_id?: string | null;
+            /** Operation Id */
+            operation_id?: string | null;
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
+            /**
+             * Sync
+             * @default false
+             */
+            sync: boolean;
+            /** Target Hash */
+            target_hash?: string | null;
+        };
+        /** DissentDispositionRecord */
+        DissentDispositionRecord: {
+            /** Challenge Id */
+            challenge_id: string;
+            /**
+             * Disposition
+             * @enum {string}
+             */
+            disposition: "adopt" | "accept_risk" | "defer_out_of_scope";
+            /** Reason */
+            reason: string;
+        };
+        /** DivergencePoint */
+        DivergencePoint: {
+            /** Axis */
+            axis: string;
+            /** Divergence Id */
+            divergence_id: string;
+            /** Option Ids */
+            option_ids: string[];
+            /** Statement */
+            statement: string;
         };
         /**
          * EarsPattern
@@ -1367,6 +1734,38 @@ export interface components {
             recent_tools: components["schemas"]["RecentTool"][];
             /** Steer Count */
             steer_count: number;
+        };
+        /** OptionRevision */
+        OptionRevision: {
+            /** Assumptions */
+            assumptions?: string[];
+            /**
+             * Invalidated
+             * @default false
+             */
+            invalidated: boolean;
+            /** Invalidated Reason */
+            invalidated_reason?: string | null;
+            /** Key Seams */
+            key_seams?: string[];
+            /** Option Id */
+            option_id: string;
+            /** Responses */
+            responses?: components["schemas"]["ChallengeResponse"][];
+            /**
+             * Revision Index
+             * @default 1
+             */
+            revision_index: number;
+            /**
+             * Summary
+             * @default
+             */
+            summary: string;
+            /** Target Paths */
+            target_paths: string[];
+            /** Tradeoffs */
+            tradeoffs?: string[];
         };
         /** PantheonSeatSummary */
         PantheonSeatSummary: {
@@ -1763,6 +2162,17 @@ export interface components {
             /** Target Hash */
             target_hash?: string | null;
         };
+        /** RepoContextBrief */
+        RepoContextBrief: {
+            /** Existing Constraints */
+            existing_constraints?: string[];
+            /** Key Seams */
+            key_seams?: string[];
+            /** Relevant Paths */
+            relevant_paths?: string[];
+            /** Summary */
+            summary: string;
+        };
         /** RequestRevisionCommand */
         RequestRevisionCommand: {
             /**
@@ -2057,6 +2467,7 @@ export interface components {
             /** Created At */
             created_at: string;
             dag: components["schemas"]["DagView"];
+            deliberation?: components["schemas"]["DeliberationView"] | null;
             delivery_acceptance?: components["schemas"]["DeliveryAcceptance"] | null;
             design?: components["schemas"]["DesignSpec"] | null;
             /** Design Approved */
@@ -2214,6 +2625,43 @@ export interface components {
             runs: components["schemas"]["RunSummary"][];
             /** Seeded */
             seeded: string[];
+        };
+        /** SelectDirectionCommand */
+        SelectDirectionCommand: {
+            /** Absorbed Points */
+            absorbed_points?: string[];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            action: "select_direction";
+            /** Actor */
+            actor?: string | null;
+            /**
+             * Auto Advance
+             * @default true
+             */
+            auto_advance: boolean;
+            /** Dissent Dispositions */
+            dissent_dispositions?: components["schemas"]["DissentDispositionRecord"][];
+            /** Expected State Revision */
+            expected_state_revision?: number | null;
+            /**
+             * Instructions
+             * @default
+             */
+            instructions: string;
+            /** Operation Id */
+            operation_id?: string | null;
+            /** Selected Option Id */
+            selected_option_id: string;
+            /**
+             * Sync
+             * @default false
+             */
+            sync: boolean;
+            /** Target Hash */
+            target_hash?: string | null;
         };
         /**
          * SpecStatus
@@ -2983,7 +3431,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["PauseCommand"] | components["schemas"]["ResumeCommand"] | components["schemas"]["ApproveSpecCommand"] | components["schemas"]["ApproveDesignCommand"] | components["schemas"]["ApprovePlanCommand"] | components["schemas"]["ClarifyCommand"] | components["schemas"]["RetryTaskCommand"] | components["schemas"]["AcceptRiskCommand"] | components["schemas"]["ReassignHumanCommand"] | components["schemas"]["RetryWorkflowCommand"] | components["schemas"]["PromoteToExecuteCommand"] | components["schemas"]["RequestRevisionCommand"] | components["schemas"]["ReopenRunCommand"];
+                "application/json": components["schemas"]["PauseCommand"] | components["schemas"]["ResumeCommand"] | components["schemas"]["ApproveSpecCommand"] | components["schemas"]["ApproveDesignCommand"] | components["schemas"]["ApprovePlanCommand"] | components["schemas"]["ClarifyCommand"] | components["schemas"]["RetryTaskCommand"] | components["schemas"]["AcceptRiskCommand"] | components["schemas"]["ReassignHumanCommand"] | components["schemas"]["RetryWorkflowCommand"] | components["schemas"]["PromoteToExecuteCommand"] | components["schemas"]["RequestRevisionCommand"] | components["schemas"]["ReopenRunCommand"] | components["schemas"]["AskAndRepairCommand"] | components["schemas"]["SelectDirectionCommand"] | components["schemas"]["DisposeDissentCommand"] | components["schemas"]["AddOptionCommand"];
             };
         };
         responses: {

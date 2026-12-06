@@ -16,15 +16,22 @@ from olympus.core.contracts import (
     ApprovalTarget,
     BudgetLedger,
     BudgetPolicy,
+    ChallengeItem,
+    CritiqueSeverity,
+    DeliberationSummary,
     DesignSpec,
+    DirectionDecision,
     GoalSpec,
+    OptionRevision,
     ProviderTimeoutRetry,
     ReviewVerdict,
+    RouteOption,
     RunEvent,
     RunStatus,
     TaskNode,
     TaskPlan,
     TaskStatus,
+    pending_blocking_challenge_ids,
 )
 from olympus.core.dag import compute_dispatchable_tasks
 from olympus.core.store import NotFoundError, RunStore
@@ -38,6 +45,8 @@ from olympus.graph.progress import (
 from olympus.harness.activity import tool_output_status
 from olympus.harness.receipt import build_turn_receipt
 from olympus.stages.align import clarification_note_states, has_pending_resynthesis
+from olympus.stages.common import default_artifacts_root
+from olympus.stages.deliberation import DesignDeliberationState
 from olympus.web.approval_review import (
     APPROVAL_ARTIFACTS,
     ApprovalReview,
@@ -1418,6 +1427,232 @@ def _latest_post_dag_verdict(
         return None
 
 
+def _read_deliberation_json(
+    primary_dir: Path, fallback_dir: Path, filename: str
+) -> str | None:
+    for base in (primary_dir, fallback_dir):
+        candidate = base / filename
+        if candidate.is_file():
+            return candidate.read_text(encoding="utf-8")
+    return None
+
+
+def _is_stage1_deliberation_event(ev: RunEvent) -> bool:
+    return ev.stage == "align_deliberation" or ev.payload.get("stage") == "align_deliberation"
+
+
+def _interjection_payload(ev: RunEvent) -> dict[str, Any]:
+    p = ev.payload
+    return {
+        "stage": str(p.get("stage") or ev.stage or "design_deliberation"),
+        "target_id": str(p["target_id"]) if p.get("target_id") else None,
+        "message": str(p.get("message") or ""),
+        "repair_round_id": str(p["repair_round_id"]) if p.get("repair_round_id") else None,
+        "actor": ev.actor,
+        "created_at": ev.created_at.isoformat(),
+    }
+
+
+def _build_stage1_deliberation(
+    events: Sequence[RunEvent],
+    spec: GoalSpec | None,
+    *,
+    run_dir: Path,
+    fallback_dir: Path,
+) -> dict[str, Any] | None:
+    raw = _read_deliberation_json(run_dir, fallback_dir, "deliberation-align.json")
+    has_s1_events = any(
+        ev.event_type.startswith("deliberation.") and _is_stage1_deliberation_event(ev)
+        for ev in events
+    )
+    if raw is None and not has_s1_events:
+        return None
+    s1_interjections = [
+        _interjection_payload(ev)
+        for ev in events
+        if ev.event_type == "deliberation.human_interjected" and _is_stage1_deliberation_event(ev)
+    ]
+    if raw is not None:
+        summary = DeliberationSummary.model_validate_json(raw)
+        by_note_id = {note.id: note for note in (spec.minority_notes if spec else ())}
+        merged_notes = [by_note_id.get(n.id, n) for n in summary.merged_notes]
+        blocking_notes = [n for n in merged_notes if n.severity == CritiqueSeverity.BLOCKING]
+        synced = summary.model_copy(
+            update={"merged_notes": merged_notes, "blocking_notes": blocking_notes}
+        )
+        # Blocking CodeConflictItems are mirrored into spec.minority_notes under their
+        # conflict_id; filter out conflict_ids whose mirrored note is now resolved=True.
+        resolved_ids = {nid for nid, note in by_note_id.items() if note.resolved}
+        unresolved_blocking_ids = [
+            bid for bid in synced.unresolved_blocking_ids if bid not in resolved_ids
+        ]
+        return {
+            "choices": [c.model_dump(mode="json") for c in synced.choices],
+            "code_conflicts": [c.model_dump(mode="json") for c in synced.code_conflicts],
+            "blocking_notes": [n.model_dump(mode="json") for n in synced.blocking_notes],
+            "merged_notes": [n.model_dump(mode="json") for n in synced.merged_notes],
+            "interjections": s1_interjections,
+            "suppressed_duplicates": synced.suppressed_duplicates,
+            "unresolved_blocking_ids": unresolved_blocking_ids,
+        }
+    notes = list(spec.minority_notes) if spec is not None else []
+    blocking = [n for n in notes if n.severity == CritiqueSeverity.BLOCKING]
+    return {
+        "choices": [],
+        "code_conflicts": [],
+        "blocking_notes": [n.model_dump(mode="json") for n in blocking],
+        "merged_notes": [n.model_dump(mode="json") for n in notes],
+        "interjections": s1_interjections,
+        "suppressed_duplicates": 0,
+        "unresolved_blocking_ids": [n.id for n in blocking if not n.resolved],
+    }
+
+
+def _build_stage2_deliberation(
+    events: Sequence[RunEvent],
+    *,
+    run_dir: Path,
+    fallback_dir: Path,
+) -> dict[str, Any] | None:
+    raw = _read_deliberation_json(run_dir, fallback_dir, "deliberation-design.json")
+    s2_events = [
+        ev for ev in events
+        if not _is_stage1_deliberation_event(ev)
+        and ev.event_type in (
+            "deliberation.round_started", "deliberation.round_completed",
+            "deliberation.option_submitted", "deliberation.option_revised",
+            "deliberation.challenge_filed", "deliberation.human_interjected",
+            "deliberation.dissent_disposed", "deliberation.direction_selected",
+        )
+    ]
+    if raw is None and not s2_events:
+        return None
+
+    state: DesignDeliberationState | None = (
+        DesignDeliberationState.model_validate_json(raw) if raw is not None else None
+    )
+    rounds: list[dict[str, Any]] = []
+    round_lookup: dict[tuple[str, int, str, str | None], list[int]] = {}
+    models_by_opt: dict[str, str] = {}
+    ev_options: dict[str, RouteOption] = {}
+    ev_revs: dict[str, list[OptionRevision]] = {}
+    ev_challenges: dict[str, ChallengeItem] = {}
+    interjections: list[dict[str, Any]] = []
+    ev_decision: DirectionDecision | None = None
+
+    def _close_open_rounds(lookup_key: tuple[str, int, str, str | None], completed_ts: str) -> bool:
+        closed = False
+        for idx in round_lookup.get(lookup_key, ()):
+            if rounds[idx]["status"] == "started":
+                rounds[idx]["status"] = "completed"
+                rounds[idx]["completed_at"] = completed_ts
+            closed = True
+        return closed
+
+    for ev in s2_events:
+        p = ev.payload
+        ts = ev.created_at.isoformat()
+        if ev.event_type in ("deliberation.round_started", "deliberation.round_completed"):
+            st = str(p.get("stage") or "design_deliberation")
+            if st == "align_deliberation":
+                continue
+            ridx = int(p.get("round_index") or 0)
+            trig = str(p.get("trigger") or "initial")
+            tid = str(p["target_id"]) if p.get("target_id") else None
+            key = (st, ridx, trig, tid)
+            if ev.event_type == "deliberation.round_started":
+                round_lookup.setdefault(key, []).append(len(rounds))
+                rounds.append({
+                    "stage": st, "round_index": ridx, "trigger": trig,
+                    "status": "started", "target_id": tid,
+                    "started_at": ts, "completed_at": None,
+                })
+            else:
+                if not _close_open_rounds(key, ts):
+                    rounds.append({
+                        "stage": st, "round_index": ridx, "trigger": trig,
+                        "status": "completed", "target_id": tid,
+                        "started_at": None, "completed_at": ts,
+                    })
+                # DeliberationStage.run_deliberation starts round 0 ("initial") and,
+                # when R3 runs, emits one closing round_completed for ("rebuttal", round 1).
+                if st == "design_deliberation" and trig == "rebuttal" and tid is None:
+                    _close_open_rounds((st, 0, "initial", None), ts)
+        elif ev.event_type == "deliberation.option_submitted":
+            oid = str(p.get("option_id") or "")
+            if oid and p.get("model"):
+                models_by_opt[oid] = str(p["model"])
+            if isinstance(p.get("option"), dict):
+                opt = RouteOption.model_validate(p["option"])
+                ev_options[opt.option_id] = opt
+        elif ev.event_type == "deliberation.option_revised":
+            oid = str(p.get("option_id") or "")
+            if oid and p.get("model"):
+                models_by_opt[oid] = str(p["model"])
+            if isinstance(p.get("option"), dict):
+                opt = RouteOption.model_validate(p["option"])
+                ev_options[opt.option_id] = opt
+            if isinstance(p.get("revision"), dict):
+                rev = OptionRevision.model_validate(p["revision"])
+                ev_revs.setdefault(rev.option_id, []).append(rev)
+        elif ev.event_type == "deliberation.challenge_filed":
+            if isinstance(p.get("challenge"), dict):
+                ch = ChallengeItem.model_validate(p["challenge"])
+                ev_challenges[ch.challenge_id] = ch
+        elif ev.event_type == "deliberation.human_interjected":
+            interjections.append(_interjection_payload(ev))
+        elif ev.event_type == "deliberation.direction_selected" and isinstance(
+            p.get("decision"), dict
+        ):
+            ev_decision = DirectionDecision.model_validate(p["decision"])
+
+    options_src = list(state.options) if state is not None else list(ev_options.values())
+    revs_src = state.revisions if state is not None else ev_revs
+    challenges_src = (
+        list(state.review.challenges) if state is not None else list(ev_challenges.values())
+    )
+    divergences_src = list(state.review.divergences) if state is not None else []
+    decision_src = state.decision if state is not None else ev_decision
+    if not (rounds or options_src or challenges_src or interjections or state is not None):
+        return None
+    return {
+        "spec_id": state.spec_id if state is not None else None,
+        "spec_hash": state.spec_hash if state is not None else None,
+        "repo_facts": state.repo_brief.model_dump(mode="json") if state is not None else None,
+        "rounds": rounds,
+        "options": [
+            {
+                **opt.model_dump(mode="json"),
+                "model": models_by_opt.get(opt.option_id),
+                "revisions": [r.model_dump(mode="json") for r in revs_src.get(opt.option_id, [])],
+            }
+            for opt in options_src
+        ],
+        "challenges": [
+            {**ch.model_dump(mode="json"), "fact_verified": ch.fact_verified}
+            for ch in challenges_src
+        ],
+        "divergences": [div.model_dump(mode="json") for div in divergences_src],
+        "interjections": interjections,
+        "decision": decision_src.model_dump(mode="json") if decision_src is not None else None,
+        "unresolved_blocking_ids": pending_blocking_challenge_ids(challenges_src),
+    }
+
+
+def _build_deliberation_view(
+    events: Sequence[RunEvent],
+    spec: GoalSpec | None,
+    *,
+    run_dir: Path,
+    fallback_dir: Path,
+) -> dict[str, Any] | None:
+    stage1 = _build_stage1_deliberation(events, spec, run_dir=run_dir, fallback_dir=fallback_dir)
+    stage2 = _build_stage2_deliberation(events, run_dir=run_dir, fallback_dir=fallback_dir)
+    if stage1 is None and stage2 is None:
+        return None
+    return {"stage1": stage1, "stage2": stage2}
+
+
 def _build_post_dag_summary(
     events: list[RunEvent], run_status: RunStatus, run_dir: Path, *, artifacts_root: Path
 ) -> dict[str, Any] | None:
@@ -1633,6 +1868,18 @@ def build_run_projection(
     )
     post_dag = _build_post_dag_summary(
         events, snap["status"], run_dir, artifacts_root=resolved_artifacts_root
+    )
+    fallback_run_dir = default_artifacts_root(store, Path(workspace_root).resolve()) / run_id
+    deliberation = _build_deliberation_view(
+        events, spec, run_dir=run_dir, fallback_dir=fallback_run_dir
+    )
+    stage2_view = deliberation["stage2"] if deliberation is not None else None
+    stage2_persisted = (
+        _read_deliberation_json(run_dir, fallback_run_dir, "deliberation-design.json") is not None
+    )
+    stage2_running = bool(
+        stage2_view is not None
+        and any(r.get("status") == "started" for r in stage2_view["rounds"])
     )
 
     receipt_by_task: dict[str, dict[str, Any]] = {}
@@ -1927,6 +2174,28 @@ def build_run_projection(
             "detail": spec.goal,
             "actions": ["approve_spec"],
         }
+    elif (
+        stage2_view is not None
+        and snap["status"] != RunStatus.CANCELLED
+        and bool(stage2_view["options"])
+        and stage2_view["decision"] is None
+        and design is None
+        and stage2_persisted
+        and not stage2_running
+    ):
+        blocking_ids = stage2_view["unresolved_blocking_ids"]
+        hitl_banner = {
+            "kind": "direction_gate",
+            "tone": "warn",
+            "task_id": None,
+            "headline": (
+                f"关口 2a 待拍板：Stage 2 路线对比含 {len(blocking_ids)} 项未处置高危异议"
+                if blocking_ids
+                else "关口 2a 待拍板：请选择技术路线方向以展开 DesignSpec"
+            ),
+            "detail": f"共 {len(stage2_view['options'])} 条候选路线等待选型或局部修复。",
+            "actions": ["dispose_dissent", "select_direction", "ask_and_repair", "add_option"],
+        }
     elif design is not None and not design_approved:
         hitl_banner = {
             "kind": "design_gate",
@@ -2121,6 +2390,7 @@ def build_run_projection(
         "pending_resynthesis": pending_resynthesis,
         "resynthesis_error": resynthesis_error,
         "clarification_notes": clarification_notes,
+        "deliberation": deliberation,
         "spec": spec.model_dump(mode="json") if spec else None,
         "design": design.model_dump(mode="json") if design else None,
         "plan": plan.model_dump(mode="json") if plan else None,

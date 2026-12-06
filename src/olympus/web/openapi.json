@@ -164,6 +164,92 @@
         "title": "AcceptanceCriterion",
         "type": "object"
       },
+      "AddOptionCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "const": "add_option",
+            "title": "Action",
+            "type": "string"
+          },
+          "actor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actor"
+          },
+          "auto_advance": {
+            "default": true,
+            "title": "Auto Advance",
+            "type": "boolean"
+          },
+          "constraint_description": {
+            "minLength": 1,
+            "title": "Constraint Description",
+            "type": "string"
+          },
+          "expected_state_revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected State Revision"
+          },
+          "operation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Operation Id"
+          },
+          "option_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Option Id"
+          },
+          "sync": {
+            "default": false,
+            "title": "Sync",
+            "type": "boolean"
+          },
+          "target_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Hash"
+          }
+        },
+        "required": [
+          "action",
+          "constraint_description"
+        ],
+        "title": "AddOptionCommand",
+        "type": "object"
+      },
       "AmbiguityItem": {
         "additionalProperties": false,
         "properties": {
@@ -523,6 +609,102 @@
         "title": "ApproveSpecCommand",
         "type": "object"
       },
+      "AskAndRepairCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "const": "ask_and_repair",
+            "title": "Action",
+            "type": "string"
+          },
+          "actor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actor"
+          },
+          "auto_advance": {
+            "default": true,
+            "title": "Auto Advance",
+            "type": "boolean"
+          },
+          "expected_state_revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected State Revision"
+          },
+          "message": {
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          },
+          "operation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Operation Id"
+          },
+          "stage": {
+            "default": "design_deliberation",
+            "enum": [
+              "align_deliberation",
+              "design_deliberation",
+              "design_spec"
+            ],
+            "title": "Stage",
+            "type": "string"
+          },
+          "sync": {
+            "default": false,
+            "title": "Sync",
+            "type": "boolean"
+          },
+          "target_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Hash"
+          },
+          "target_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Id"
+          }
+        },
+        "required": [
+          "action",
+          "message"
+        ],
+        "title": "AskAndRepairCommand",
+        "type": "object"
+      },
       "AttemptArtifactsResponse": {
         "additionalProperties": false,
         "properties": {
@@ -621,6 +803,40 @@
           "unknown_outcome_calls"
         ],
         "title": "BudgetSummary",
+        "type": "object"
+      },
+      "ChallengeResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "challenge_id": {
+            "minLength": 1,
+            "title": "Challenge Id",
+            "type": "string"
+          },
+          "claimed_tradeoff": {
+            "default": "",
+            "title": "Claimed Tradeoff",
+            "type": "string"
+          },
+          "decision": {
+            "enum": [
+              "revised",
+              "accepted_tradeoff"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "diff_summary": {
+            "default": "",
+            "title": "Diff Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "challenge_id",
+          "decision"
+        ],
+        "title": "ChallengeResponse",
         "type": "object"
       },
       "CheckKind": {
@@ -797,6 +1013,41 @@
           "parent_dir"
         ],
         "title": "CloneWorkspaceRequest",
+        "type": "object"
+      },
+      "CodeConflictItem": {
+        "additionalProperties": false,
+        "properties": {
+          "blocking": {
+            "default": false,
+            "title": "Blocking",
+            "type": "boolean"
+          },
+          "conflict_id": {
+            "minLength": 1,
+            "title": "Conflict Id",
+            "type": "string"
+          },
+          "evidence_refs": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Evidence Refs",
+            "type": "array"
+          },
+          "summary": {
+            "minLength": 1,
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "conflict_id",
+          "summary",
+          "evidence_refs"
+        ],
+        "title": "CodeConflictItem",
         "type": "object"
       },
       "CommandResponse": {
@@ -1677,6 +1928,562 @@
         "title": "DeleteWorkspaceResponse",
         "type": "object"
       },
+      "DeliberationChallengeView": {
+        "additionalProperties": false,
+        "properties": {
+          "affected_premise": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Affected Premise"
+          },
+          "challenge_id": {
+            "title": "Challenge Id",
+            "type": "string"
+          },
+          "disposition": {
+            "anyOf": [
+              {
+                "enum": [
+                  "adopt",
+                  "accept_risk",
+                  "defer_out_of_scope"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disposition"
+          },
+          "evidence_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Evidence Refs",
+            "type": "array"
+          },
+          "fact_verified": {
+            "default": false,
+            "title": "Fact Verified",
+            "type": "boolean"
+          },
+          "kind": {
+            "enum": [
+              "fact_verification",
+              "risk"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "resolution_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolution Note"
+          },
+          "resolved": {
+            "default": false,
+            "title": "Resolved",
+            "type": "boolean"
+          },
+          "severity": {
+            "title": "Severity",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "target_option_id": {
+            "title": "Target Option Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "challenge_id",
+          "target_option_id",
+          "kind",
+          "severity",
+          "summary"
+        ],
+        "title": "DeliberationChallengeView",
+        "type": "object"
+      },
+      "DeliberationChoice": {
+        "additionalProperties": false,
+        "properties": {
+          "blocking": {
+            "default": true,
+            "title": "Blocking",
+            "type": "boolean"
+          },
+          "choice_id": {
+            "minLength": 1,
+            "title": "Choice Id",
+            "type": "string"
+          },
+          "options": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Options",
+            "type": "array"
+          },
+          "question": {
+            "minLength": 1,
+            "title": "Question",
+            "type": "string"
+          },
+          "recommended_default": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recommended Default"
+          },
+          "why_it_matters": {
+            "default": "",
+            "title": "Why It Matters",
+            "type": "string"
+          }
+        },
+        "required": [
+          "choice_id",
+          "question"
+        ],
+        "title": "DeliberationChoice",
+        "type": "object"
+      },
+      "DeliberationInterjectionView": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "default": "human",
+            "title": "Actor",
+            "type": "string"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "repair_round_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repair Round Id"
+          },
+          "stage": {
+            "title": "Stage",
+            "type": "string"
+          },
+          "target_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Id"
+          }
+        },
+        "required": [
+          "stage",
+          "message"
+        ],
+        "title": "DeliberationInterjectionView",
+        "type": "object"
+      },
+      "DeliberationOptionView": {
+        "additionalProperties": false,
+        "properties": {
+          "assumptions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Assumptions",
+            "type": "array"
+          },
+          "constraint_axis": {
+            "title": "Constraint Axis",
+            "type": "string"
+          },
+          "custom_constraint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Constraint"
+          },
+          "estimated_blast_radius": {
+            "default": "medium",
+            "title": "Estimated Blast Radius",
+            "type": "string"
+          },
+          "invalidated": {
+            "default": false,
+            "title": "Invalidated",
+            "type": "boolean"
+          },
+          "invalidated_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invalidated Reason"
+          },
+          "key_seams": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Key Seams",
+            "type": "array"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "near_duplicate_warning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Near Duplicate Warning"
+          },
+          "option_id": {
+            "title": "Option Id",
+            "type": "string"
+          },
+          "revision_index": {
+            "default": 0,
+            "title": "Revision Index",
+            "type": "integer"
+          },
+          "revisions": {
+            "items": {
+              "$ref": "#/components/schemas/OptionRevision"
+            },
+            "title": "Revisions",
+            "type": "array"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "target_paths": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Target Paths",
+            "type": "array"
+          },
+          "tradeoffs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tradeoffs",
+            "type": "array"
+          }
+        },
+        "required": [
+          "option_id",
+          "constraint_axis",
+          "summary",
+          "target_paths"
+        ],
+        "title": "DeliberationOptionView",
+        "type": "object"
+      },
+      "DeliberationRoundView": {
+        "additionalProperties": false,
+        "properties": {
+          "completed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At"
+          },
+          "round_index": {
+            "title": "Round Index",
+            "type": "integer"
+          },
+          "stage": {
+            "title": "Stage",
+            "type": "string"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "status": {
+            "default": "completed",
+            "enum": [
+              "started",
+              "completed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "target_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Id"
+          },
+          "trigger": {
+            "title": "Trigger",
+            "type": "string"
+          }
+        },
+        "required": [
+          "stage",
+          "round_index",
+          "trigger"
+        ],
+        "title": "DeliberationRoundView",
+        "type": "object"
+      },
+      "DeliberationStage1View": {
+        "additionalProperties": false,
+        "properties": {
+          "blocking_notes": {
+            "items": {
+              "$ref": "#/components/schemas/CritiqueNote"
+            },
+            "title": "Blocking Notes",
+            "type": "array"
+          },
+          "choices": {
+            "items": {
+              "$ref": "#/components/schemas/DeliberationChoice"
+            },
+            "title": "Choices",
+            "type": "array"
+          },
+          "code_conflicts": {
+            "items": {
+              "$ref": "#/components/schemas/CodeConflictItem"
+            },
+            "title": "Code Conflicts",
+            "type": "array"
+          },
+          "interjections": {
+            "items": {
+              "$ref": "#/components/schemas/DeliberationInterjectionView"
+            },
+            "title": "Interjections",
+            "type": "array"
+          },
+          "merged_notes": {
+            "items": {
+              "$ref": "#/components/schemas/CritiqueNote"
+            },
+            "title": "Merged Notes",
+            "type": "array"
+          },
+          "suppressed_duplicates": {
+            "default": 0,
+            "title": "Suppressed Duplicates",
+            "type": "integer"
+          },
+          "unresolved_blocking_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unresolved Blocking Ids",
+            "type": "array"
+          }
+        },
+        "title": "DeliberationStage1View",
+        "type": "object"
+      },
+      "DeliberationStage2View": {
+        "additionalProperties": false,
+        "properties": {
+          "challenges": {
+            "items": {
+              "$ref": "#/components/schemas/DeliberationChallengeView"
+            },
+            "title": "Challenges",
+            "type": "array"
+          },
+          "decision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DirectionDecision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "divergences": {
+            "items": {
+              "$ref": "#/components/schemas/DivergencePoint"
+            },
+            "title": "Divergences",
+            "type": "array"
+          },
+          "interjections": {
+            "items": {
+              "$ref": "#/components/schemas/DeliberationInterjectionView"
+            },
+            "title": "Interjections",
+            "type": "array"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/DeliberationOptionView"
+            },
+            "title": "Options",
+            "type": "array"
+          },
+          "repo_facts": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RepoContextBrief"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rounds": {
+            "items": {
+              "$ref": "#/components/schemas/DeliberationRoundView"
+            },
+            "title": "Rounds",
+            "type": "array"
+          },
+          "spec_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Spec Hash"
+          },
+          "spec_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Spec Id"
+          },
+          "unresolved_blocking_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unresolved Blocking Ids",
+            "type": "array"
+          }
+        },
+        "title": "DeliberationStage2View",
+        "type": "object"
+      },
+      "DeliberationView": {
+        "additionalProperties": false,
+        "properties": {
+          "stage1": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliberationStage1View"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stage2": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliberationStage2View"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "DeliberationView",
+        "type": "object"
+      },
       "DeliverableKind": {
         "enum": [
           "web_app",
@@ -2182,6 +2989,241 @@
           "cost"
         ],
         "title": "DesignTradeoff",
+        "type": "object"
+      },
+      "DirectionDecision": {
+        "additionalProperties": false,
+        "properties": {
+          "absorbed_points": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Absorbed Points",
+            "type": "array"
+          },
+          "content_hash": {
+            "default": "",
+            "title": "Content Hash",
+            "type": "string"
+          },
+          "decision_id": {
+            "title": "Decision Id",
+            "type": "string"
+          },
+          "dissent_dispositions": {
+            "items": {
+              "$ref": "#/components/schemas/DissentDispositionRecord"
+            },
+            "title": "Dissent Dispositions",
+            "type": "array"
+          },
+          "instructions": {
+            "default": "",
+            "title": "Instructions",
+            "type": "string"
+          },
+          "selected_option_id": {
+            "minLength": 1,
+            "title": "Selected Option Id",
+            "type": "string"
+          },
+          "spec_hash": {
+            "minLength": 1,
+            "title": "Spec Hash",
+            "type": "string"
+          }
+        },
+        "required": [
+          "spec_hash",
+          "selected_option_id"
+        ],
+        "title": "DirectionDecision",
+        "type": "object"
+      },
+      "DisposeDissentCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "const": "dispose_dissent",
+            "title": "Action",
+            "type": "string"
+          },
+          "actor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actor"
+          },
+          "auto_advance": {
+            "default": true,
+            "title": "Auto Advance",
+            "type": "boolean"
+          },
+          "challenge_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Challenge Id"
+          },
+          "disposition": {
+            "anyOf": [
+              {
+                "enum": [
+                  "adopt",
+                  "accept_risk",
+                  "defer_out_of_scope"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disposition"
+          },
+          "dispositions": {
+            "items": {
+              "$ref": "#/components/schemas/DissentDispositionRecord"
+            },
+            "title": "Dispositions",
+            "type": "array"
+          },
+          "expected_state_revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected State Revision"
+          },
+          "note_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note Id"
+          },
+          "operation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Operation Id"
+          },
+          "reason": {
+            "default": "",
+            "title": "Reason",
+            "type": "string"
+          },
+          "sync": {
+            "default": false,
+            "title": "Sync",
+            "type": "boolean"
+          },
+          "target_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Hash"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "DisposeDissentCommand",
+        "type": "object"
+      },
+      "DissentDispositionRecord": {
+        "additionalProperties": false,
+        "properties": {
+          "challenge_id": {
+            "minLength": 1,
+            "title": "Challenge Id",
+            "type": "string"
+          },
+          "disposition": {
+            "enum": [
+              "adopt",
+              "accept_risk",
+              "defer_out_of_scope"
+            ],
+            "title": "Disposition",
+            "type": "string"
+          },
+          "reason": {
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "challenge_id",
+          "disposition",
+          "reason"
+        ],
+        "title": "DissentDispositionRecord",
+        "type": "object"
+      },
+      "DivergencePoint": {
+        "additionalProperties": false,
+        "properties": {
+          "axis": {
+            "minLength": 1,
+            "title": "Axis",
+            "type": "string"
+          },
+          "divergence_id": {
+            "minLength": 1,
+            "title": "Divergence Id",
+            "type": "string"
+          },
+          "option_ids": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 2,
+            "title": "Option Ids",
+            "type": "array"
+          },
+          "statement": {
+            "minLength": 1,
+            "title": "Statement",
+            "type": "string"
+          }
+        },
+        "required": [
+          "divergence_id",
+          "axis",
+          "option_ids",
+          "statement"
+        ],
+        "title": "DivergencePoint",
         "type": "object"
       },
       "EarsPattern": {
@@ -2870,6 +3912,85 @@
           "steer_count"
         ],
         "title": "LiveProgress",
+        "type": "object"
+      },
+      "OptionRevision": {
+        "additionalProperties": false,
+        "properties": {
+          "assumptions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Assumptions",
+            "type": "array"
+          },
+          "invalidated": {
+            "default": false,
+            "title": "Invalidated",
+            "type": "boolean"
+          },
+          "invalidated_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invalidated Reason"
+          },
+          "key_seams": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Key Seams",
+            "type": "array"
+          },
+          "option_id": {
+            "minLength": 1,
+            "title": "Option Id",
+            "type": "string"
+          },
+          "responses": {
+            "items": {
+              "$ref": "#/components/schemas/ChallengeResponse"
+            },
+            "title": "Responses",
+            "type": "array"
+          },
+          "revision_index": {
+            "default": 1,
+            "minimum": 1.0,
+            "title": "Revision Index",
+            "type": "integer"
+          },
+          "summary": {
+            "default": "",
+            "title": "Summary",
+            "type": "string"
+          },
+          "target_paths": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Target Paths",
+            "type": "array"
+          },
+          "tradeoffs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tradeoffs",
+            "type": "array"
+          }
+        },
+        "required": [
+          "option_id",
+          "target_paths"
+        ],
+        "title": "OptionRevision",
         "type": "object"
       },
       "PantheonSeatSummary": {
@@ -3928,6 +5049,42 @@
         "title": "ReopenRunCommand",
         "type": "object"
       },
+      "RepoContextBrief": {
+        "additionalProperties": false,
+        "properties": {
+          "existing_constraints": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Existing Constraints",
+            "type": "array"
+          },
+          "key_seams": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Key Seams",
+            "type": "array"
+          },
+          "relevant_paths": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Relevant Paths",
+            "type": "array"
+          },
+          "summary": {
+            "minLength": 1,
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "summary"
+        ],
+        "title": "RepoContextBrief",
+        "type": "object"
+      },
       "RequestRevisionCommand": {
         "additionalProperties": false,
         "properties": {
@@ -4807,6 +5964,16 @@
           "dag": {
             "$ref": "#/components/schemas/DagView"
           },
+          "deliberation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliberationView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delivery_acceptance": {
             "anyOf": [
               {
@@ -5298,6 +6465,100 @@
           "pending_ruling_total"
         ],
         "title": "SeedDemoResponse",
+        "type": "object"
+      },
+      "SelectDirectionCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "absorbed_points": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Absorbed Points",
+            "type": "array"
+          },
+          "action": {
+            "const": "select_direction",
+            "title": "Action",
+            "type": "string"
+          },
+          "actor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actor"
+          },
+          "auto_advance": {
+            "default": true,
+            "title": "Auto Advance",
+            "type": "boolean"
+          },
+          "dissent_dispositions": {
+            "items": {
+              "$ref": "#/components/schemas/DissentDispositionRecord"
+            },
+            "title": "Dissent Dispositions",
+            "type": "array"
+          },
+          "expected_state_revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected State Revision"
+          },
+          "instructions": {
+            "default": "",
+            "title": "Instructions",
+            "type": "string"
+          },
+          "operation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Operation Id"
+          },
+          "selected_option_id": {
+            "minLength": 1,
+            "title": "Selected Option Id",
+            "type": "string"
+          },
+          "sync": {
+            "default": false,
+            "title": "Sync",
+            "type": "boolean"
+          },
+          "target_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Hash"
+          }
+        },
+        "required": [
+          "action",
+          "selected_option_id"
+        ],
+        "title": "SelectDirectionCommand",
         "type": "object"
       },
       "SpecStatus": {
@@ -7192,10 +8453,13 @@
                 "discriminator": {
                   "mapping": {
                     "accept_risk": "#/components/schemas/AcceptRiskCommand",
+                    "add_option": "#/components/schemas/AddOptionCommand",
                     "approve_design": "#/components/schemas/ApproveDesignCommand",
                     "approve_plan": "#/components/schemas/ApprovePlanCommand",
                     "approve_spec": "#/components/schemas/ApproveSpecCommand",
+                    "ask_and_repair": "#/components/schemas/AskAndRepairCommand",
                     "clarify": "#/components/schemas/ClarifyCommand",
+                    "dispose_dissent": "#/components/schemas/DisposeDissentCommand",
                     "pause": "#/components/schemas/PauseCommand",
                     "promote_to_execute": "#/components/schemas/PromoteToExecuteCommand",
                     "reassign_human": "#/components/schemas/ReassignHumanCommand",
@@ -7203,7 +8467,8 @@
                     "request_revision": "#/components/schemas/RequestRevisionCommand",
                     "resume": "#/components/schemas/ResumeCommand",
                     "retry_task": "#/components/schemas/RetryTaskCommand",
-                    "retry_workflow": "#/components/schemas/RetryWorkflowCommand"
+                    "retry_workflow": "#/components/schemas/RetryWorkflowCommand",
+                    "select_direction": "#/components/schemas/SelectDirectionCommand"
                   },
                   "propertyName": "action"
                 },
@@ -7246,6 +8511,18 @@
                   },
                   {
                     "$ref": "#/components/schemas/ReopenRunCommand"
+                  },
+                  {
+                    "$ref": "#/components/schemas/AskAndRepairCommand"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SelectDirectionCommand"
+                  },
+                  {
+                    "$ref": "#/components/schemas/DisposeDissentCommand"
+                  },
+                  {
+                    "$ref": "#/components/schemas/AddOptionCommand"
                   }
                 ],
                 "title": "Payload"
