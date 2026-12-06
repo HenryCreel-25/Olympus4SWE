@@ -174,6 +174,7 @@ class DeliveryAndStabilityMetrics(StrictModel):
     structured_turns_total: int = Field(default=0, ge=0)
     structured_turns_first_pass: int = Field(default=0, ge=0)
     schema_first_pass_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    retried_actors: list[str] = Field(default_factory=list)
     llm_calls: int = Field(default=0, ge=0)
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)

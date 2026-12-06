@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from olympus.core.contracts import (
     AcceptanceCriterion,
     ChallengeItem,
@@ -35,11 +37,15 @@ from tests.evals.deliberative_schemas import (
     DeliveryAndStabilityMetrics,
     Stage1DeliberationMetrics,
     Stage2DeliberationMetrics,
+    StageTimingSlice,
     default_deliberative_dataset_path,
     load_deliberative_cases,
 )
 from tests.evals.deliberative_scorers import (
     analyze_schema_first_pass,
+    analyze_schema_retries,
+    compute_composite_score,
+    extract_top_bottlenecks,
     render_markdown_report,
     run_blinded_pair_judge,
     score_stage2,
@@ -381,3 +387,327 @@ def test_dissent_disposition_record_validation_contract() -> None:
         reason="Add atomic SQLite transaction guard",
     )
     assert rec.disposition == "adopt"
+
+
+def test_identical_design_scores_same_tradeoff_and_composite_without_delib_leakage(
+    tmp_path: Path,
+) -> None:
+    case = load_deliberative_cases()[0]  # DB-001
+    spec = GoalSpec(
+        spec_id="spec-1",
+        goal="Notify users",
+        deliverable_kind=DeliverableKind.LIBRARY,
+        observable_surfaces=["src/notify/router.py"],
+        actors=["caller"],
+        test_seams=["tests/test_notify.py"],
+        requirements=[
+            RequirementItem(
+                id="R1",
+                actor="caller",
+                description="Send alert",
+                ears_criteria=[
+                    AcceptanceCriterion(
+                        id="AC-1",
+                        pattern=EarsPattern.EVENT_DRIVEN,
+                        condition="called",
+                        outcome="returns status",
+                    )
+                ],
+            )
+        ],
+        status=SpecStatus.CONFIRMED,
+    )
+    fixed_design = DesignSpec(
+        architecture_summary="Simple alert handler.",
+        modules=[
+            DesignModule(
+                id="M1",
+                name="Notify",
+                responsibility="Send alert",
+                requirement_refs=["R1"],
+                target_paths=["src/notify/router.py"],
+            )
+        ],
+        interfaces=[
+            InterfaceContract(
+                id="IF-1",
+                provider_module_id="M1",
+                signature="send_alert()",
+                input_schema=[SchemaField(name="x", type_expr="str")],
+                output_schema=[SchemaField(name="y", type_expr="dict")],
+            )
+        ],
+        design_tradeoffs=[DesignTradeoff(impact="existing_system", choice="A", cost="B")],
+        spec_id=spec.spec_id,
+        spec_hash=spec.content_hash,
+    )
+    delib_state = DesignDeliberationState(
+        run_id="run-1",
+        spec_id=spec.spec_id,
+        spec_hash=spec.content_hash,
+        repo_brief=RepoContextBrief(
+            summary="Notes durability, latency, isolation, sqlite, retry only in brief."
+        ),
+        options=[
+            RouteOption(
+                option_id="opt-1",
+                constraint_axis="minimal_diff",
+                summary="Route mentioning durability and isolation",
+                target_paths=["src/notify/router.py"],
+                key_seams=["send_alert"],
+            )
+        ],
+        revisions={},
+        review=DeliberationReview(),
+    )
+
+    s2_product = score_stage2(case, delib_state=None, design=fixed_design, workspace_root=tmp_path)
+    s2_delib = score_stage2(
+        case, delib_state=delib_state, design=fixed_design, workspace_root=tmp_path
+    )
+    assert s2_delib.tradeoff_axis_coverage == s2_product.tradeoff_axis_coverage
+
+    s1 = Stage1DeliberationMetrics(blind_spot_coverage=1.0, constraint_coverage=1.0)
+    delivery = DeliveryAndStabilityMetrics(
+        completed_to_plan=True,
+        workspace_read_only_intact=True,
+        required_design_terms_coverage=1.0,
+    )
+    assert compute_composite_score(s1, s2_delib, delivery) == compute_composite_score(
+        s1, s2_product, delivery
+    )
+
+
+def test_adopted_dissent_missing_substantive_terms_cannot_score_full_accuracy(
+    tmp_path: Path,
+) -> None:
+    case = load_deliberative_cases()[0]  # DB-001
+    (tmp_path / "src" / "notify").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "src" / "notify" / "router.py").write_text("x = 1\n", encoding="utf-8")
+
+    spec = GoalSpec(
+        spec_id="spec-1",
+        goal="Notify users",
+        deliverable_kind=DeliverableKind.LIBRARY,
+        observable_surfaces=["src/notify/router.py"],
+        actors=["caller"],
+        test_seams=["tests/test_notify.py"],
+        requirements=[
+            RequirementItem(
+                id="R1",
+                actor="caller",
+                description="Send alert",
+                ears_criteria=[
+                    AcceptanceCriterion(
+                        id="AC-1",
+                        pattern=EarsPattern.EVENT_DRIVEN,
+                        condition="called",
+                        outcome="returns status",
+                    )
+                ],
+            )
+        ],
+        status=SpecStatus.CONFIRMED,
+    )
+    adopted = ChallengeItem(
+        challenge_id="CH-1",
+        target_option_id="opt-1",
+        kind="risk",
+        severity=CritiqueSeverity.BLOCKING,
+        summary="Notify requires a transactional outbox and duplicate suppression.",
+        affected_premise="Direct write is sufficient",
+        disposition="adopt",
+        resolved=True,
+        resolution_note="Adopt transactional outbox",
+    )
+    decision = DirectionDecision(
+        spec_hash=spec.content_hash,
+        selected_option_id="opt-1",
+        dissent_dispositions=[
+            DissentDispositionRecord(
+                challenge_id="CH-1",
+                disposition="adopt",
+                reason="Adopt transactional outbox",
+            )
+        ],
+    )
+    delib_state = DesignDeliberationState(
+        run_id="run-adopt",
+        spec_id=spec.spec_id,
+        spec_hash=spec.content_hash,
+        repo_brief=RepoContextBrief(summary="brief"),
+        options=[
+            RouteOption(
+                option_id="opt-1",
+                constraint_axis="minimal_diff",
+                summary="Route 1",
+                target_paths=["src/notify/router.py"],
+                key_seams=["send_alert"],
+            ),
+            RouteOption(
+                option_id="opt-2",
+                constraint_axis="failure_first",
+                summary="Route 2",
+                target_paths=["src/notify/outbox.py"],
+                key_seams=["OutboxQueue"],
+            ),
+        ],
+        revisions={},
+        review=DeliberationReview(challenges=[adopted]),
+        decision=decision,
+    )
+    design_without_outbox = DesignSpec(
+        architecture_summary="Simple Notify wrapper with no queue.",
+        modules=[
+            DesignModule(
+                id="M1",
+                name="Notify",
+                responsibility="Send alert",
+                requirement_refs=["R1"],
+                target_paths=["src/notify/router.py"],
+            )
+        ],
+        interfaces=[
+            InterfaceContract(
+                id="IF-1",
+                provider_module_id="M1",
+                signature="send_alert()",
+                input_schema=[SchemaField(name="x", type_expr="str")],
+                output_schema=[SchemaField(name="y", type_expr="dict")],
+            )
+        ],
+        design_tradeoffs=[DesignTradeoff(impact="existing_system", choice="opt-1", cost="opt-2")],
+        spec_id=spec.spec_id,
+        spec_hash=spec.content_hash,
+        selected_option_id="opt-1",
+        decision_ref=decision.decision_id,
+    )
+
+    metrics = score_stage2(
+        case,
+        delib_state=delib_state,
+        design=design_without_outbox,
+        workspace_root=tmp_path,
+        pre_gate_challenge_ids=["CH-1"],
+    )
+    assert metrics.decision_bound_to_design is True
+    assert metrics.dissent_disposition_accuracy < 1.0
+
+    # Also ensure JSON schema key names (e.g. "modules") never cause false adoption hits.
+    adopted_boundary = adopted.model_copy(
+        update={"summary": "Notify needs a module boundary."}
+    )
+    delib_boundary = delib_state.model_copy(
+        update={"review": DeliberationReview(challenges=[adopted_boundary])}
+    )
+    metrics_boundary = score_stage2(
+        case,
+        delib_state=delib_boundary,
+        design=design_without_outbox,
+        workspace_root=tmp_path,
+        pre_gate_challenge_ids=["CH-1"],
+    )
+    assert metrics_boundary.dissent_disposition_accuracy < 1.0
+
+
+def test_resume_rejects_mismatched_mode_records(tmp_path: Path) -> None:
+    case = load_deliberative_cases()[0]
+    live_dir = tmp_path / "live-dir"
+    live_dir.mkdir()
+    live_rec = DeliberativeCaseRecord(
+        case_id=case.case_id,
+        scenario_kind=case.scenario_kind,
+        expected_deliberation_fit=case.expected_deliberation_fit,
+        variant="deliberative_blueprint",
+        mode="live",
+        provider_model="live-model-v1",
+        driver_spec="pi@live-model-v1",
+        run_id="run-live-1",
+        stage1=Stage1DeliberationMetrics(blind_spot_coverage=1.0, constraint_coverage=1.0),
+        stage2=Stage2DeliberationMetrics(),
+        delivery=DeliveryAndStabilityMetrics(completed_to_plan=True, total_tokens=10000),
+        composite_score=0.9,
+    )
+    (live_dir / "records.jsonl").write_text(live_rec.model_dump_json() + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "mock-resume-out"
+    runner = DeliberativeEvalRunner(
+        output_dir=out_dir,
+        mode="mock",
+        case_ids=[case.case_id],
+        resume_dir=live_dir,
+    )
+    with pytest.raises(ValueError, match="has mode='live', expected 'mock'"):
+        runner.run()
+
+
+def test_retry_bottleneck_attributes_stage1_retry_to_stage1_segment() -> None:
+    seq = 0
+
+    def _ev(actor: str, purpose: str) -> RunEvent:
+        nonlocal seq
+        seq += 1
+        return RunEvent(
+            event_seq=seq,
+            run_id="r1",
+            stage="budget",
+            event_type="budget.settled",
+            actor=actor,
+            payload={"purpose": purpose, "input_tokens": 100, "output_tokens": 50},
+            state_revision=seq,
+        )
+
+    events = [
+        _ev("align:proposer", "pi_step_1"),
+        _ev("align:proposer", "pi_step_1"),
+        _ev("deliberation:challenger", "pi_step_1"),
+    ]
+    total, first_pass, rate, retried = analyze_schema_retries(events, failed=False)
+    assert (total, first_pass, rate) == (2, 1, 0.5)
+    assert retried == ["align:proposer"]
+
+    case = load_deliberative_cases()[0]
+    rec = DeliberativeCaseRecord(
+        case_id=case.case_id,
+        scenario_kind=case.scenario_kind,
+        expected_deliberation_fit=case.expected_deliberation_fit,
+        variant="deliberative_blueprint",
+        mode="live",
+        run_id="run-r1",
+        stage1=Stage1DeliberationMetrics(blind_spot_coverage=1.0, constraint_coverage=1.0),
+        stage2=Stage2DeliberationMetrics(),
+        delivery=DeliveryAndStabilityMetrics(
+            completed_to_plan=True,
+            structured_turns_total=total,
+            structured_turns_first_pass=first_pass,
+            schema_first_pass_rate=rate,
+            retried_actors=retried,
+            total_tokens=331345,
+            total_latency_s=1040.829,
+        ),
+        composite_score=1.0,
+        stage_timings=[
+            StageTimingSlice(
+                segment="stage1_intake_align_critic",
+                elapsed_s=66.746,
+                llm_calls=3,
+                input_tokens=8000,
+                output_tokens=4970,
+            ),
+            StageTimingSlice(
+                segment="stage2_deliberate_design",
+                elapsed_s=490.509,
+                llm_calls=36,
+                input_tokens=120000,
+                output_tokens=65676,
+            ),
+        ],
+        bottleneck_segment="stage2_deliberate_design",
+    )
+    entries = extract_top_bottlenecks([rec])
+    retry_entries = [e for e in entries if e.kind == "schema_retry"]
+    assert len(retry_entries) == 1
+    assert retry_entries[0].segment == "stage1_intake_align_critic"
+    assert retry_entries[0].elapsed_s == 66.746
+    assert retry_entries[0].total_tokens == 12970
+    assert "align:proposer" in retry_entries[0].detail

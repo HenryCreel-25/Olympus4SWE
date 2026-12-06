@@ -599,7 +599,7 @@ def _build_mock_responder(case: DeliberativeEvalCase) -> Any:
                 else f" Single-line modular design covering {design_terms_hint}."
             )
             dissent_theme = (
-                case.rubric.expected_dissent_themes[0]
+                ", ".join(case.rubric.expected_dissent_themes[:3])
                 if case.rubric.expected_dissent_themes
                 else "compatibility"
             )
@@ -814,7 +814,9 @@ class DeliberativeEvalRunner:
         )
         return summary
 
-    def _read_prior_records(self, records_path: Path) -> list[DeliberativeCaseRecord]:
+    def _read_prior_records(
+        self, records_path: Path, *, expected_model: str | None = None
+    ) -> list[DeliberativeCaseRecord]:
         if self.resume_dir is None:
             records_path.write_text("", encoding="utf-8")
             return []
@@ -827,6 +829,22 @@ class DeliberativeEvalRunner:
             for line in prior_path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
+        for rec in prior:
+            if rec.mode != self.mode:
+                raise ValueError(
+                    f"cannot resume from {prior_path}: record {rec.case_id}/{rec.variant} "
+                    f"has mode={rec.mode!r}, expected {self.mode!r}"
+                )
+            if (
+                self.mode == "live"
+                and expected_model
+                and rec.provider_model
+                and rec.provider_model != expected_model
+            ):
+                raise ValueError(
+                    f"cannot resume from {prior_path}: record {rec.case_id}/{rec.variant} "
+                    f"has provider_model={rec.provider_model!r}, expected {expected_model!r}"
+                )
         if prior_path.resolve() != records_path.resolve():
             shutil.copy2(prior_path, records_path)
         return prior
@@ -850,7 +868,7 @@ class DeliberativeEvalRunner:
             resolved_driver = resolve_driver_spec(self.driver_spec, provider=self._live_provider)
 
         records_path = self.output_dir / "records.jsonl"
-        prior = self._read_prior_records(records_path)
+        prior = self._read_prior_records(records_path, expected_model=resolved_model)
         completed = {(r.case_id, r.variant, r.trial) for r in prior}
         new_records: list[DeliberativeCaseRecord] = []
 

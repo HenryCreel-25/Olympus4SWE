@@ -239,6 +239,64 @@ def _mean_pairwise_jaccard_distance(feature_sets: Sequence[set[str]]) -> float:
     return sum(distances) / len(distances)
 
 
+_CHALLENGE_NOISE_WORDS = frozenset(
+    {
+        "requires",
+        "require",
+        "needs",
+        "need",
+        "should",
+        "leaves",
+        "leave",
+        "adds",
+        "missing",
+        "inline",
+        "edit",
+        "unprotected",
+        "route",
+        "option",
+    }
+)
+
+
+def _distinctive_challenge_tokens(summary: str, case: DeliberativeEvalCase) -> set[str]:
+    """Extract content-bearing tokens from a challenge summary, dropping case boilerplate."""
+    raw_tokens = _extract_tokens(summary)
+    case_boilerplate = _extract_tokens(case.title) | _CHALLENGE_NOISE_WORDS
+    for fixture in case.repo_files:
+        case_boilerplate |= _extract_tokens(fixture.path)
+    return raw_tokens - case_boilerplate
+
+
+def _design_value_tokens(design: DesignSpec) -> set[str]:
+    """Extract tokens strictly from DesignSpec prose/values (never JSON schema field names)."""
+    parts: list[str] = [design.architecture_summary, design.strategy_rationale]
+    for inv in design.shared_invariants:
+        parts.append(inv.rule)
+    for mod in design.modules:
+        parts.extend([mod.name, mod.responsibility, *mod.target_paths])
+    for iface in design.interfaces:
+        parts.extend([iface.signature, *iface.error_cases])
+    for dm in design.data_models:
+        parts.extend([dm.name, *dm.fields])
+    for tradeoff in design.design_tradeoffs:
+        parts.extend([tradeoff.choice, tradeoff.cost])
+    return _extract_tokens("\n".join(parts))
+
+
+def _actor_to_segment(actor: str) -> str:
+    lowered = actor.strip().lower()
+    if lowered.startswith("align"):
+        return "stage1_intake_align_critic"
+    if lowered.startswith("deliberation"):
+        return "stage2_deliberate_design"
+    if lowered.startswith("design"):
+        return "stage2_design_and_validate"
+    if lowered.startswith("orchestrate"):
+        return "stage2_plan_and_validate"
+    return "structured_turns"
+
+
 def score_stage2(
     case: DeliberativeEvalCase,
     *,
@@ -248,7 +306,9 @@ def score_stage2(
     pre_gate_challenge_ids: Sequence[str] = (),
 ) -> Stage2DeliberationMetrics:
     """Score Stage 2 route diversity, R2-R3 challenge/rebuttal quality, and dissent handling."""
-    tradeoff_corpus = _design_corpus(design, None, delib_state)
+    # Variant-neutral: measure tradeoff coverage strictly on the delivered DesignSpec,
+    # never on deliberative-only intermediate artifacts (e.g. repo_brief / options).
+    tradeoff_corpus = _design_corpus(design, None, None)
     expected_axes = case.rubric.stage2_tradeoff_axes
     if expected_axes:
         tradeoff_cov = sum(
@@ -356,11 +416,14 @@ def score_stage2(
         ch for ch in challenges if ch.disposition == "adopt"
     ]
     if adopted_challenges and design is not None:
-        design_lower = design.model_dump_json().lower()
+        design_tokens = _design_value_tokens(design)
         adopted_hits = 0
         for ch in adopted_challenges:
-            tokens = _extract_tokens(ch.summary)
-            if not tokens or any(tok in design_lower for tok in tokens):
+            tokens = _distinctive_challenge_tokens(ch.summary, case)
+            if not tokens:
+                continue
+            matched = len(tokens & design_tokens)
+            if matched / len(tokens) >= 0.5:
                 adopted_hits += 1
         accuracy_checks.append(adopted_hits / len(adopted_challenges))
     elif adopted_challenges:
@@ -419,12 +482,12 @@ def score_stage2(
     )
 
 
-def analyze_schema_first_pass(
+def analyze_schema_retries(
     events: Sequence[RunEvent],
     *,
     failed: bool = False,
-) -> tuple[int, int, float]:
-    """Compute (total_structured_turns, first_pass_turns, rate) from RunStore budget events.
+) -> tuple[int, int, float, list[str]]:
+    """Return ``(total_turns, first_pass_turns, rate, retried_actors)`` from budget events.
 
     Handles all production driver accounting formats:
     - ``pi_step_<n>`` / ``opencode_step_<n>`` (each ``step == 1`` starts one ``run_turn`` attempt)
@@ -467,10 +530,21 @@ def analyze_schema_first_pass(
             attempts_by_actor["__failed_turn__"] = 2
 
     if not attempts_by_actor:
-        return 0, 0, 0.0 if failed else 1.0
+        return 0, 0, 0.0 if failed else 1.0, []
     total = len(attempts_by_actor)
-    first_pass = sum(1 for attempts in attempts_by_actor.values() if attempts == 1)
-    return total, first_pass, round(first_pass / total, 4)
+    retried = [actor for actor, attempts in attempts_by_actor.items() if attempts > 1]
+    first_pass = total - len(retried)
+    return total, first_pass, round(first_pass / total, 4), retried
+
+
+def analyze_schema_first_pass(
+    events: Sequence[RunEvent],
+    *,
+    failed: bool = False,
+) -> tuple[int, int, float]:
+    """Compute (total_structured_turns, first_pass_turns, rate) from RunStore budget events."""
+    total, first_pass, rate, _retried = analyze_schema_retries(events, failed=failed)
+    return total, first_pass, rate
 
 
 def score_delivery(
@@ -529,7 +603,7 @@ def score_delivery(
         else 1.0
     )
 
-    turns_total, turns_first_pass, first_pass_rate = analyze_schema_first_pass(
+    turns_total, turns_first_pass, first_pass_rate, retried_actors = analyze_schema_retries(
         events, failed=failure_stage is not None
     )
 
@@ -545,6 +619,7 @@ def score_delivery(
         structured_turns_total=turns_total,
         structured_turns_first_pass=turns_first_pass,
         schema_first_pass_rate=first_pass_rate,
+        retried_actors=retried_actors,
         llm_calls=llm_calls,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
@@ -733,21 +808,51 @@ def extract_top_bottlenecks(
                 )
             )
         if rec.delivery.structured_turns_total > rec.delivery.structured_turns_first_pass:
-            retries = rec.delivery.structured_turns_total - rec.delivery.structured_turns_first_pass
-            entries.append(
-                BottleneckTraceEntry(
-                    case_id=rec.case_id,
-                    variant=rec.variant,
-                    kind="schema_retry",
-                    segment=rec.bottleneck_segment or "structured_turns",
-                    elapsed_s=rec.delivery.total_latency_s,
-                    total_tokens=rec.delivery.total_tokens,
-                    detail=(
-                        f"{retries}/{rec.delivery.structured_turns_total} structured turns "
-                        f"required retry (first-pass={rec.delivery.schema_first_pass_rate:.0%})"
-                    ),
+            timings_by_seg = {t.segment: t for t in rec.stage_timings}
+            if rec.delivery.retried_actors:
+                actors_by_seg: dict[str, list[str]] = {}
+                for actor in rec.delivery.retried_actors:
+                    seg = _actor_to_segment(actor)
+                    actors_by_seg.setdefault(seg, []).append(actor)
+                for seg, seg_actors in actors_by_seg.items():
+                    seg_slice = timings_by_seg.get(seg)
+                    seg_elapsed = round(seg_slice.elapsed_s, 3) if seg_slice else 0.0
+                    seg_tokens = (
+                        seg_slice.input_tokens + seg_slice.output_tokens if seg_slice else 0
+                    )
+                    actor_list = ", ".join(seg_actors)
+                    entries.append(
+                        BottleneckTraceEntry(
+                            case_id=rec.case_id,
+                            variant=rec.variant,
+                            kind="schema_retry",
+                            segment=seg,
+                            elapsed_s=seg_elapsed,
+                            total_tokens=seg_tokens,
+                            detail=(
+                                f"retried actors=[{actor_list}] "
+                                f"(first-pass={rec.delivery.schema_first_pass_rate:.0%})"
+                            ),
+                        )
+                    )
+            else:
+                retries = (
+                    rec.delivery.structured_turns_total - rec.delivery.structured_turns_first_pass
                 )
-            )
+                entries.append(
+                    BottleneckTraceEntry(
+                        case_id=rec.case_id,
+                        variant=rec.variant,
+                        kind="schema_retry",
+                        segment="unattributed_structured_turns",
+                        elapsed_s=0.0,
+                        total_tokens=0,
+                        detail=(
+                            f"{retries}/{rec.delivery.structured_turns_total} structured turns "
+                            f"required retry (first-pass={rec.delivery.schema_first_pass_rate:.0%})"
+                        ),
+                    )
+                )
         if rec.stage_timings:
             slowest: StageTimingSlice = max(rec.stage_timings, key=lambda item: item.elapsed_s)
             slowest_tok = slowest.input_tokens + slowest.output_tokens
