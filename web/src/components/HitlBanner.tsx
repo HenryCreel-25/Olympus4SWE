@@ -8,11 +8,13 @@ import type {
   ReviewEntry,
   ReviewSection,
   RunProjection,
+  TaskPlan,
 } from "../api/types";
 import { useT } from "../i18n";
 import { localizedTable } from "../i18n/localized";
 import { APPROVAL_BUTTONS, APPROVAL_LABELS, localizeError, taskBlocker, type Variant } from "../lib/labels";
 import type { ApprovalOrigin, Workbench, WorkbenchState } from "../state/workbench";
+import { PlanDeliveryReview } from "./PlanDeliveryReview";
 import { DesignStructure, DesignTradeoff } from "./spec";
 import { Badge } from "./ui";
 
@@ -226,6 +228,9 @@ export function ApprovalReviewCard({
             <ApprovalSections sections={unchanged} onLocate={onLocate} />
           </div>
         </details>
+      ) : null}
+      {action === "approve_plan" ? (
+        <PlanDeliveryReview plan={artifact as TaskPlan} projection={projection} onLocate={onLocate} />
       ) : null}
       <div className="approval-controls">
         {review.artifact === "design" ? (

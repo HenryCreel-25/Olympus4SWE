@@ -110,6 +110,17 @@ export const EN: Record<string, string> = {
   "查看模块、数据模型与接口": "View modules, data model and interfaces",
   "查看完整 {title}": "View full {title}",
   "查看上次批准的 {title}": "View the previously approved {title}",
+  "核对交付检查": "Review delivery checks",
+  "{count} 条命令": "{count} commands",
+  "{count} 条条件无计划命令": "{count} criteria without a plan command",
+  "{count} 条命令待核对引用": "{count} commands with an unresolved criterion reference",
+  "查看检查命令": "Inspect check command",
+  "对照已批准的条件，核对命令的初始状态、操作顺序和预期结果。发现不一致时，可在下方要求修订并注明条件编号。":
+    "Compare each approved criterion with the command's starting state, action order, and expected result. To report a mismatch, request a revision below and cite the criterion ID.",
+  "当前快照无法定位该计划绑定的已批准需求版本。":
+    "The approved requirements version bound to this plan is unavailable in the current snapshot.",
+  "计划未配置此条件的命令": "No command in the plan for this criterion",
+  "无法从绑定的需求定位条件": "Criterion unavailable in the bound requirements",
   "要求修订": "Request revision",
   "等待需求融合完成…": "Waiting for re-synthesis to finish…",
   "描述需要修订的需求、边界或验收标准…":

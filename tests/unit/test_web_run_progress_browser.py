@@ -1885,6 +1885,85 @@ def test_plan_review_explains_export_batches_and_opens_evidence(export_plan, bro
     expect(page.locator("#dock-body").get_by_text("AUTH", exact=True)).to_be_visible()
 
 
+def test_plan_approval_pairs_the_bound_criterion_with_its_delivery_command(workbench, browser):
+    store, _, url = workbench
+    run_id = store.create_run(title="设备借还 · 计划审批检查")
+    rules = [
+        "预订后可取消，设备恢复可用",
+        "领取后只允许归还",
+        "归还后状态为 RETURNED",
+        "只有非法状态转换返回 INVALID_TRANSITION",
+    ]
+    spec = GoalSpec(
+        goal="正确处理实验室设备借还",
+        requirements=[RequirementItem(
+            id="FR-004", description="借单状态转换", acceptance_criteria=rules,
+        )],
+    )
+    store.save_spec(run_id, spec)
+    store.record_approval(ApprovalRecord(
+        run_id=run_id, target=ApprovalTarget.GOAL_SPEC, target_id=spec.spec_id,
+        target_hash=spec.content_hash, approver="human", decision=ApprovalDecision.APPROVED,
+    ))
+    command = (
+        "python -c \"from app import loans; loans.reserve('L1', 'CAM-1'); "
+        "assert loans.cancel('L1')['error']['code'] == 'INVALID_TRANSITION'\""
+    )
+    plan = TaskPlan(
+        spec_id=spec.spec_id, spec_hash=spec.content_hash,
+        tasks=[TaskNode(
+            task_id="LOAN", title="实现借还状态转换", objective="按规格转换借单状态",
+            requirement_refs=["FR-004"], write_scope=["app.py"],
+            acceptance_checks=[AcceptanceCheck(
+                id="review", kind=CheckKind.INDEPENDENT_REVIEW, description="复核状态转换",
+            )],
+        )],
+        delivery_checks=[DeliveryCheck(
+            requirement_id="FR-004", criterion_index=4, command=command,
+        )],
+    )
+    store.save_plan(run_id, plan)
+    page = browser.new_page()
+    writes = []
+    page.on(
+        "request",
+        lambda request: writes.append(request.url) if request.method != "GET" else None,
+    )
+    page.goto(f"{url}/?run={run_id}&nosse=1&lang=zh")
+    expect = playwright.expect
+    review = page.get_by_role("article", name="任务计划 · v1")
+    delivery = review.locator(".approval-delivery-review")
+    expect(delivery).to_contain_text("3 条条件无计划命令")
+    delivery.locator("summary").click()
+    expect(delivery.get_by_text("预订后可取消，设备恢复可用", exact=False)).to_be_visible()
+    first = delivery.get_by_role("listitem").filter(has_text="FR-004#1")
+    expect(first).to_contain_text("计划未配置此条件的命令")
+    fourth = delivery.get_by_role("listitem").filter(has_text="FR-004#4")
+    expect(fourth).to_contain_text(rules[3])
+    fourth.get_by_role("button", name="查看检查命令").click()
+    expect(review.get_by_text("/delivery_checks/0/command", exact=True)).to_be_focused()
+    expect(review.locator(".approval-origin")).to_contain_text(command)
+    expect(review.get_by_role("button", name="要求修订")).to_be_enabled()
+    assert not writes
+
+    def replace_delivery_spec(route):
+        response = route.fetch()
+        body = response.json()
+        candidate_spec = body["projection"]["spec"]
+        candidate_spec["content_hash"] = "sha256:" + "f" * 64
+        candidate_spec["requirements"][0]["acceptance_criteria"][3] = "替换后的需求内容"
+        route.fulfill(response=response, json=body)
+
+    page.route(f"{url}/api/runs/{run_id}", replace_delivery_spec)
+    page.reload()
+    delivery.locator("summary").click()
+    expect(delivery).to_contain_text("当前快照无法定位该计划绑定的已批准需求版本")
+    expect(delivery).to_contain_text("FR-004#4")
+    expect(delivery).not_to_contain_text("替换后的需求内容")
+    expect(delivery).not_to_contain_text(rules[3])
+    assert not writes
+
+
 def test_plan_review_rejects_stale_approval_and_retains_approved_checks(export_plan, browser):
     store, run_id, url, plan = export_plan
     page = browser.new_page()

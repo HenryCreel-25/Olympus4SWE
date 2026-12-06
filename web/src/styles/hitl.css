@@ -107,6 +107,22 @@
   cursor: pointer;
 }
 
+.approval-delivery-review {
+  padding: var(--space-2);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  font-size: var(--text-sm);
+}
+
+.approval-delivery-review summary {
+  cursor: pointer;
+}
+
+.approval-delivery-review p,
+.approval-delivery-review .spec-list {
+  margin-block-start: var(--space-2);
+}
+
 .approval-controls {
   display: flex;
   align-items: flex-start;
