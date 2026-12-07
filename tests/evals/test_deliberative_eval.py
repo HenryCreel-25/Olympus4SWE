@@ -132,20 +132,27 @@ def test_deliberative_vs_product_mock_end_to_end_gates_and_deltas(tmp_path: Path
         ]
         assert d_rec.stage2.deliberation_executed is True
         assert p_rec.stage2.deliberation_executed is False
-        assert d_rec.stage2.route_diversity_score > 0.7
+        if cid == "DB-007":
+            assert d_rec.stage2.route_count == 1
+            assert d_rec.stage2.selected_option_axis == "minimal_diff"
+        else:
+            assert d_rec.stage2.route_diversity_score > 0.7
         assert d_rec.stage2.rebuttal_effectiveness_rate == 1.0
         assert d_rec.stage2.dissent_preservation_rate == 1.0
         assert d_rec.stage2.dissent_disposition_accuracy == 1.0
         assert d_rec.stage2.decision_bound_to_design is True
         assert d_rec.delivery.total_tokens > p_rec.delivery.total_tokens
 
-    # Beneficial scenarios show positive triangulation delta; anti-pattern shows 0 delta + overhead
+    # Beneficial cases show positive triangulation delta; anti-pattern scales down via surgical tier
     by_kind = {row.scenario_kind: row for row in report.by_scenario_kind}
-    assert by_kind[DeliberativeScenarioKind.AMBIGUOUS_PRODUCT].triangulation_delta > 0.0
+    amb = by_kind[DeliberativeScenarioKind.AMBIGUOUS_PRODUCT]
+    assert amb.triangulation_delta > 0.0
     assert by_kind[DeliberativeScenarioKind.CONTESTED_ARCHITECTURE_RFC].triangulation_delta > 0.0
     anti = by_kind[DeliberativeScenarioKind.CONTROL_ANTI_PATTERN]
     assert anti.triangulation_delta == 0.0
-    assert anti.token_overhead_ratio is not None and anti.token_overhead_ratio > 2.0
+    assert anti.token_overhead_ratio is not None
+    assert amb.token_overhead_ratio is not None
+    assert anti.token_overhead_ratio < amb.token_overhead_ratio
 
     assert len(report.judge_verdicts) == 3
     md = render_markdown_report(report)

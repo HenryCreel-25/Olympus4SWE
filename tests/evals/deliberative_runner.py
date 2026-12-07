@@ -465,49 +465,59 @@ def _build_mock_responder(case: DeliberativeEvalCase) -> Any:
                 if case.rubric.expected_dissent_themes
                 else "compatibility"
             )
-            review = {
-                "challenges": [
-                    {
-                        "challenge_id": "CH-1",
-                        "target_option_id": "opt-1",
-                        "kind": "fact_verification",
-                        "severity": "blocking",
-                        "summary": (
-                            f"Inline edit to {first_src} leaves {theme} boundary unprotected."
-                        ),
-                        "evidence_refs": [f"{first_src}:1"],
-                    },
-                    {
-                        "challenge_id": "CH-2",
-                        "target_option_id": "opt-2",
-                        "kind": "risk",
-                        "severity": "warning",
-                        "summary": f"Protocol adapter adds indirection around {theme}.",
-                        "affected_premise": (
-                            f"Separate seam module stays lightweight for {case.title}"
-                        ),
-                    },
-                    {
-                        "challenge_id": "CH-3",
-                        "target_option_id": "opt-3",
-                        "kind": "risk",
-                        "severity": "warning",
-                        "summary": f"Resilience guard increases state complexity for {theme}.",
-                        "affected_premise": (
-                            "Dedicated failure-recovery path justifies extra schema"
-                        ),
-                    },
-                ],
-                "divergences": [
+            present_ids = [
+                oid for oid in ("opt-1", "opt-2", "opt-3") if f'"option_id": "{oid}"' in full_text
+            ] or ["opt-1", "opt-2", "opt-3"]
+            all_challenges = [
+                {
+                    "challenge_id": "CH-1",
+                    "target_option_id": "opt-1",
+                    "kind": "fact_verification",
+                    "severity": "blocking",
+                    "summary": (
+                        f"Inline edit to {first_src} leaves {theme} boundary unprotected."
+                    ),
+                    "evidence_refs": [f"{first_src}:1"],
+                },
+                {
+                    "challenge_id": "CH-2",
+                    "target_option_id": "opt-2",
+                    "kind": "risk",
+                    "severity": "warning",
+                    "summary": f"Protocol adapter adds indirection around {theme}.",
+                    "affected_premise": (
+                        f"Separate seam module stays lightweight for {case.title}"
+                    ),
+                },
+                {
+                    "challenge_id": "CH-3",
+                    "target_option_id": "opt-3",
+                    "kind": "risk",
+                    "severity": "warning",
+                    "summary": f"Resilience guard increases state complexity for {theme}.",
+                    "affected_premise": (
+                        "Dedicated failure-recovery path justifies extra schema"
+                    ),
+                },
+            ]
+            challenges = [c for c in all_challenges if c["target_option_id"] in present_ids]
+            divergences = (
+                [
                     {
                         "divergence_id": "DIV-1",
                         "axis": case.rubric.stage2_tradeoff_axes[0]
                         if case.rubric.stage2_tradeoff_axes
                         else "modularity",
-                        "option_ids": ["opt-1", "opt-2", "opt-3"],
+                        "option_ids": present_ids,
                         "statement": f"Routes split on {tradeoff_hint} vs minimal surface area.",
                     }
-                ],
+                ]
+                if len(present_ids) >= 2
+                else []
+            )
+            review = {
+                "challenges": challenges,
+                "divergences": divergences,
             }
             return LLMResponse(
                 content=json.dumps(review, ensure_ascii=False),

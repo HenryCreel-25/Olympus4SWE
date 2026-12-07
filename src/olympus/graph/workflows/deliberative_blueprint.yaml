@@ -93,7 +93,7 @@ routers:
     key: route
     default: critic
     rules:
-      blocked: gate_spec
+      blocked: critic
       ready: critic
   - at: critic
     key: route

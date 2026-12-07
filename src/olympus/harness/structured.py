@@ -98,6 +98,7 @@ def run_structured_turn[T: BaseModel](
     model_cls: type[T],
     trace_path: Path | None = None,
     max_steps: int | None = None,
+    disable_tools: bool = False,
     max_parse_retries: int = 2,
     temperature: float = 0.0,
     max_validation_retries: int = 0,
@@ -111,7 +112,7 @@ def run_structured_turn[T: BaseModel](
     """Return one validated structured payload from an external agent driver."""
     prompt = user_prompt
     turn_max_steps = max_steps
-    turn_disable_tools = False
+    turn_disable_tools = disable_tools
     disable_tools_supported = True
     synthesized_after_cap = False
     parse_retries = 0

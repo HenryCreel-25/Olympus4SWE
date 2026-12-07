@@ -16,7 +16,11 @@ import olympus.providers.base as pb
 from olympus.core.dag import validate_design_spec
 from olympus.core.store import RunStore
 from olympus.graph.engine import run_graph
-from olympus.stages.deliberation import DeliberationStage, DirectionBlockedError
+from olympus.stages.deliberation import (
+    DeliberationStage,
+    DirectionBlockedError,
+    classify_deliberation_tier,
+)
 
 
 def _confirmed_spec() -> c.GoalSpec:
@@ -235,6 +239,7 @@ def _default_stage2_responder(
 
 def test_r0_r3_near_duplicate_and_role_drivers(tmp_path: Path) -> None:
     seen_models: dict[str, str | None] = {}
+    seen_disable_tools: dict[str, bool] = {}
 
     class RecordingDriver:
         name = "rec"
@@ -242,6 +247,7 @@ def test_r0_r3_near_duplicate_and_role_drivers(tmp_path: Path) -> None:
 
         def run_turn(self, request: hd.DriverTurnRequest, **_kw: object) -> hd.TurnOutcome:
             seen_models[request.actor] = request.model
+            seen_disable_tools[request.actor] = request.disable_tools
             resp = _default_stage2_responder(
                 [pb.ChatMessage(role="user", content=request.user_prompt)]
             )
@@ -275,6 +281,10 @@ def test_r0_r3_near_duplicate_and_role_drivers(tmp_path: Path) -> None:
     assert seen_models["deliberation:proposer:minimal_diff"] == "m-min"
     assert seen_models["deliberation:challenger"] == "m-chk"
     assert seen_models["deliberation:proposer:clean_seam"] == "base-model"
+    assert seen_disable_tools["deliberation:brief"] is False
+    assert seen_disable_tools["deliberation:challenger"] is False
+    assert seen_disable_tools["deliberation:proposer:minimal_diff"] is True
+    assert seen_disable_tools["deliberation:proposer:opt-1"] is True
     assert stage.state_path(rid).is_file()
     submitted = [
         ev.payload
@@ -563,3 +573,228 @@ def test_design_expansion_repair_and_blueprint_graph_pause_resume(tmp_path: Path
     assert repaired_design.modules[0].name == "RepairedCatalog"
     assert repaired_design.selected_option_id == "opt-1"
     assert repaired_design.decision_ref == decision.decision_id
+
+
+def test_surgical_tier_runs_single_route_and_skips_r3_on_warning_only(tmp_path: Path) -> None:
+    (tmp_path / "src" / "pricing").mkdir(parents=True)
+    (tmp_path / "src" / "pricing" / "discount.py").write_text(
+        "def apply_discount(amount: float, rate: float) -> float:\n"
+        "    return amount * (1 - rate)\n",
+        encoding="utf-8",
+    )
+    crit = c.AcceptanceCriterion(
+        id="AC-1",
+        pattern=c.EarsPattern.UNWANTED_BEHAVIOR,
+        condition="rate < 0 or rate > 1",
+        outcome="apply_discount raises ValueError",
+    )
+    surgical_spec = c.GoalSpec(
+        spec_id="spec-surgical",
+        goal="Update apply_discount(amount, rate) to raise ValueError outside [0, 1]",
+        deliverable_kind=c.DeliverableKind.LIBRARY,
+        observable_surfaces=["Python function apply_discount"],
+        actors=["caller"],
+        test_seams=["pricing.discount.apply_discount"],
+        requirements=[
+            c.RequirementItem(
+                id="R1",
+                actor="caller",
+                description="Reject out-of-range rate values with ValueError",
+                ears_criteria=[crit],
+            )
+        ],
+        out_of_scope=["currency conversion"],
+        status=c.SpecStatus.CONFIRMED,
+    )
+    brief = c.RepoContextBrief(
+        summary="Single pricing helper module in src/pricing/discount.py",
+        relevant_paths=[
+            "src/pricing/discount.py",
+            "src/pricing/__init__.py",
+            "tests/test_discount.py",
+            "pyproject.toml",
+        ],
+        key_seams=["apply_discount(amount, rate)"],
+        existing_constraints=["preserve signature"],
+    )
+    tier, axes, _reason = classify_deliberation_tier(surgical_spec, brief)
+    assert tier == "surgical"
+    assert axes == ("minimal_diff",)
+
+    answered_stage1_noise_spec = surgical_spec.model_copy(
+        update={
+            "open_ambiguities": [
+                c.AmbiguityItem(
+                    id=f"AMB-{idx}",
+                    question=f"Resolved clarification #{idx}?",
+                    impact="minor detail",
+                    options=["yes", "no"],
+                    answer="yes",
+                )
+                for idx in range(1, 4)
+            ],
+            "minority_notes": [
+                c.CritiqueNote(
+                    id="N-S1",
+                    perspective=c.CritiquePerspective.ENGINEERING,
+                    severity=c.CritiqueSeverity.BLOCKING,
+                    summary="Stage 1 note already accepted at spec freeze",
+                    evidence_refs=["src/pricing/discount.py:1"],
+                )
+            ],
+        }
+    )
+    tier_answered, axes_answered, _ = classify_deliberation_tier(
+        answered_stage1_noise_spec, brief
+    )
+    assert tier_answered == "surgical"
+    assert axes_answered == ("minimal_diff",)
+
+    three_req_spec = surgical_spec.model_copy(
+        update={
+            "requirements": [
+                surgical_spec.requirements[0],
+                c.RequirementItem(
+                    id="R2",
+                    actor="caller",
+                    description="Preserve valid-range return values",
+                    ears_criteria=[crit],
+                ),
+                c.RequirementItem(
+                    id="R3",
+                    actor="caller",
+                    description="Expose unit tests covering boundaries",
+                    ears_criteria=[crit],
+                ),
+            ]
+        }
+    )
+    tier_three, axes_three, _ = classify_deliberation_tier(three_req_spec, brief)
+    assert tier_three == "full"
+    assert len(axes_three) == 3
+
+    r3_called = False
+    challenger_prompts: list[str] = []
+
+    def responder(msgs: Sequence[pb.ChatMessage], *_args: Any, **_kw: Any) -> pb.LLMResponse:
+        nonlocal r3_called
+        text = "\n".join(m.content for m in msgs)
+        if "RepoContextBrief JSON" in text:
+            return pb.LLMResponse(content=brief.model_dump_json())
+        if "RouteOption JSON" in text:
+            return pb.LLMResponse(
+                content=json.dumps(
+                    _option_payload(
+                        "opt-1",
+                        "minimal_diff",
+                        ["src/pricing/discount.py", "tests/test_discount.py"],
+                        ["apply_discount"],
+                    )
+                )
+            )
+        if "DeliberationReview JSON" in text:
+            challenger_prompts.append(text)
+            return pb.LLMResponse(
+                content=json.dumps(
+                    {
+                        "challenges": [
+                            {
+                                "challenge_id": "CH-W1",
+                                "target_option_id": "opt-1",
+                                "kind": "risk",
+                                "severity": "warning",
+                                "summary": "NaN input could bypass simple inequality",
+                                "affected_premise": "Caller passes finite floats",
+                            }
+                        ],
+                        "divergences": [],
+                    }
+                )
+            )
+        if "OptionRevision JSON" in text:
+            r3_called = True
+        raise AssertionError(f"Unexpected call: {text[:120]}")
+
+    store = RunStore(tmp_path / "olympus.db")
+    rid = store.create_run(title="surgical", workflow_name="deliberative_blueprint")
+    store.save_spec(rid, surgical_spec, actor="align")
+    stage = DeliberationStage(
+        store=store,
+        provider=pb.MockLLMProvider(responder=responder),
+        workspace_root=tmp_path,
+        artifacts_root=tmp_path / "runs",
+    )
+    state = stage.run_deliberation(rid)
+
+    assert [opt.option_id for opt in state.options] == ["opt-1"]
+    assert state.options[0].constraint_axis == "minimal_diff"
+    assert not r3_called
+    assert state.revisions == {}
+    assert state.round_index == 0
+    assert challenger_prompts and "divergences to []" in challenger_prompts[0]
+    completed = [
+        ev.payload
+        for ev in store.list_events(rid)
+        if ev.event_type == "deliberation.round_completed"
+    ]
+    assert completed[-1]["tier"] == "surgical"
+    assert completed[-1]["axes"] == ["minimal_diff"]
+
+
+def test_r2_challenger_enforces_deterministic_challenge_and_blocking_caps(tmp_path: Path) -> None:
+    attempts = 0
+
+    def responder(msgs: Sequence[pb.ChatMessage], *args: Any, **kw: Any) -> pb.LLMResponse:
+        nonlocal attempts
+        text = "\n".join(m.content for m in msgs)
+        if "DeliberationReview JSON" in text:
+            attempts += 1
+            if attempts == 1:
+                return pb.LLMResponse(
+                    content=json.dumps(
+                        {
+                            "challenges": [
+                                {
+                                    "challenge_id": f"CH-{idx}",
+                                    "target_option_id": "opt-1",
+                                    "kind": "risk",
+                                    "severity": "blocking",
+                                    "summary": f"Over-enumerated risk #{idx}",
+                                    "affected_premise": f"premise-{idx}",
+                                }
+                                for idx in range(1, 4)
+                            ],
+                            "divergences": [],
+                        }
+                    )
+                )
+            return pb.LLMResponse(
+                content=json.dumps(
+                    {
+                        "challenges": [
+                            {
+                                "challenge_id": "CH-1",
+                                "target_option_id": "opt-1",
+                                "kind": "fact_verification",
+                                "severity": "blocking",
+                                "summary": "list_items ignores query pagination",
+                                "evidence_refs": ["src/app.py:1"],
+                            }
+                        ],
+                        "divergences": [
+                            {
+                                "divergence_id": "DIV-1",
+                                "axis": "boundary",
+                                "option_ids": ["opt-1", "opt-3"],
+                                "statement": "Inline handler vs standalone resilience module",
+                            }
+                        ],
+                    }
+                )
+            )
+        return _default_stage2_responder(msgs, **kw)
+
+    _, rid, stage, _ = _setup(tmp_path, responder=responder)
+    state = stage.run_deliberation(rid)
+    assert attempts == 2
+    assert len(state.review.challenges) == 1

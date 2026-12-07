@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+from collections import Counter
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -13,7 +15,9 @@ from pydantic import Field
 from olympus.core.contracts import (
     ApprovalTarget,
     ChallengeItem,
+    CritiqueSeverity,
     DeliberationReview,
+    DeliverableKind,
     DirectionDecision,
     DissentDispositionRecord,
     GoalSpec,
@@ -44,37 +48,174 @@ from olympus.stages.design import DesignStage
 from olympus.tools.aci import WorkspaceToolkit
 
 RouteAxis = Literal["minimal_diff", "clean_seam", "failure_first"]
+DeliberationTier = Literal["surgical", "focused", "full"]
 DEFAULT_ROUTE_AXES: tuple[RouteAxis, ...] = ("minimal_diff", "clean_seam", "failure_first")
+
+_BRIEF_STEP_CAP = 5
+_PROPOSER_STEP_CAP = 2
+_CHALLENGER_STEP_CAP = 6
+_REVISER_STEP_CAP = 2
+
+_MAX_CHALLENGES_PER_OPTION = 2
+_MAX_TOTAL_CHALLENGES = 6
+_MAX_BLOCKING_PER_OPTION = 1
+_MAX_DIVERGENCES = 4
+
+_TEST_PATH_RE = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|spec)/|(?:^|/)(?:test_[^/]+|[^/]+_test\.[^/]+)$",
+    re.IGNORECASE,
+)
+_METADATA_PATH_RE = re.compile(
+    r"(?:^|/)(?:__init__\.py|pyproject\.toml|setup\.(?:py|cfg)|"
+    r"package\.json|readme(?:\.[^/]+)?|Makefile)$",
+    re.IGNORECASE,
+)
+_ARCH_COMPLEXITY_RE = re.compile(
+    r"\b(?:"
+    r"rfc|architect\w*|modular|subsystems?|microservices?|services?|pipelines?|workflows?|"
+    r"concurren\w*|multi-?process|multiprocess|threads?|locks?|leases?|deadlocks?|race|"
+    r"sqlite|database|db|postgres|mysql|redis|persist\w*|migrations?|schemas?|transactions?|"
+    r"cach\w*|invalidat\w*|stream\w*|webhooks?|queues?|brokers?|schedul\w*|workers?|"
+    r"retr(?:y|ies)|dead-?letter|idempoten\w*|quotas?|meter\w*|rate-?limit\w*|audit\w*|"
+    r"crash\s+recover\w*|failover|rollback|backpressure|shard\w*|replicat\w*|tenants?|"
+    r"notifications?|channels?|state\s+machine|outbox"
+    r")\b",
+    re.IGNORECASE,
+)
+_FOCUSED_EXCLUDE_RE = re.compile(
+    r"\b(?:rfc|architect\w*|modular|services?|workflows?|pipelines?|multi-?process|tenants?)\b",
+    re.IGNORECASE,
+)
 
 _AXIS_DIRECTIVES: dict[str, str] = {
     "minimal_diff": "Minimize changed surface area and reuse existing interfaces/paths.",
     "clean_seam": "Establish clear module boundaries and contracts even if seams shift.",
-    "failure_first": "Prioritize failure recovery, idempotency, concurrency guards, and rollback.",
+    "failure_first": (
+        "Prioritize failure recovery, idempotency, concurrency guards, and rollback while keeping "
+        "transactional state transitions cohesive in minimal deep modules (avoid splitting a "
+        "single database/transaction core across unnecessary layers)."
+    ),
     "custom": "Follow the human-supplied custom constraint strictly without diluting it.",
 }
 _BRIEF_PROMPT = (
-    "Inspect the repository strictly read-only to produce a concise RepoContextBrief JSON "
-    "summarizing relevant paths, existing seams, and system constraints."
+    "Inspect the repository strictly read-only to produce a concise, high-signal RepoContextBrief "
+    "JSON summarizing relevant paths, exact public function/class seams, key line numbers, and "
+    "existing storage/concurrency/compatibility constraints so downstream proposers need no extra "
+    "repository scans."
 )
 _PROPOSER_PROMPT = (
     "You are an independent read-only architecture proposer in Stage 2 deliberation. "
-    "Design ONE distinct RouteOption bound strictly to the assigned constraint_axis. "
+    "Design ONE distinct, cohesive RouteOption bound strictly to the assigned constraint_axis "
+    "directly from the provided RepoContextBrief and frozen GoalSpec (do NOT call tools). "
+    "Prefer 1-2 deep cohesive modules over speculative horizontal splits. "
     "Do not reference other routes or invent champion recommendations. Output RouteOption JSON."
 )
 _CHALLENGER_PROMPT = (
     "You are a cold-start read-only challenger reviewing Stage 2 RouteOption proposals. "
-    "Verify factual premises and identify risks or divergences. Rules: "
+    "Verify factual premises and identify ONLY high-signal risks or divergences. Rules: "
     "(1) kind='fact_verification' requires workspace-relative path:line evidence_refs; "
     "(2) kind='risk' requires non-empty affected_premise; "
-    "(3) NEVER score, rank, vote for a winner, or merge multiple options."
+    "(3) NEVER score, rank, vote for a winner, or merge multiple options; "
+    "(4) Stay strictly within the challenge budget in the prompt—merge related issues by root "
+    "cause instead of listing fine-grained nits, use severity='blocking' ONLY for hard "
+    "correctness, safety, or contract violations, and return an empty challenges list if a "
+    "route has no material flaw."
 )
 _REVISER_PROMPT = (
     "Revise ONLY your own Stage 2 RouteOption against the targeted challenges. "
     "Respond to each ChallengeItem with decision='revised' (concrete structural updates to "
     "target_paths/key_seams/assumptions plus diff_summary) or decision='accepted_tradeoff' "
     "(explicit claimed_tradeoff), or set invalidated=true with invalidated_reason. "
-    "Output only one OptionRevision JSON object."
+    "Keep the route cohesive: prefer decision='accepted_tradeoff' with a clear cost statement "
+    "over splitting a single-transaction core into extra modules or wrappers just to appease "
+    "a warning. Output only one OptionRevision JSON object."
 )
+
+
+def _is_metadata_path(path: str) -> bool:
+    normalized = path.strip().replace("\\", "/").lstrip("./")
+    return bool(_METADATA_PATH_RE.search(normalized))
+
+
+def _is_non_logic_path(path: str) -> bool:
+    normalized = path.strip().replace("\\", "/").lstrip("./")
+    return bool(_TEST_PATH_RE.search(normalized) or _METADATA_PATH_RE.search(normalized))
+
+
+def classify_deliberation_tier(
+    spec: GoalSpec,
+    brief: RepoContextBrief,
+) -> tuple[DeliberationTier, tuple[RouteAxis, ...], str]:
+    """Deterministically classify Stage 2 deliberation breadth from frozen GoalSpec + R0 brief."""
+    unique_paths = list(
+        dict.fromkeys(
+            p.strip().replace("\\", "/").lstrip("./")
+            for p in brief.relevant_paths
+            if p.strip()
+        )
+    )
+    non_meta_paths = [p for p in unique_paths if not _is_metadata_path(p)]
+    core_code_paths = [p for p in non_meta_paths if not _is_non_logic_path(p)]
+    has_blocking_notes = spec.status != SpecStatus.CONFIRMED and any(
+        note.severity == CritiqueSeverity.BLOCKING and not note.resolved
+        for note in spec.minority_notes
+    )
+    unresolved_ambiguities = [
+        amb for amb in spec.open_ambiguities if not (amb.answer or "").strip()
+    ]
+    corpus = " ".join(
+        [
+            spec.goal,
+            brief.summary,
+            *(req.description for req in spec.requirements),
+            *(
+                f"{crit.condition} {crit.outcome}"
+                for req in spec.requirements
+                for crit in req.ears_criteria
+            ),
+        ]
+    )
+    narrow_kind = spec.deliverable_kind in {DeliverableKind.LIBRARY, DeliverableKind.CLI}
+    narrow_surface = (
+        len(core_code_paths) <= 1
+        and len(non_meta_paths) <= 2
+        and len(unique_paths) <= 4
+        and len(unresolved_ambiguities) == 0
+        and not has_blocking_notes
+    )
+    if (
+        narrow_kind
+        and narrow_surface
+        and len(spec.requirements) <= 2
+        and len(brief.key_seams) <= 2
+        and len(spec.test_seams) <= 2
+        and not _ARCH_COMPLEXITY_RE.search(corpus)
+    ):
+        return (
+            "surgical",
+            ("minimal_diff",),
+            "single-file surgical scope without architectural tradeoff signals",
+        )
+    if (
+        narrow_kind
+        and narrow_surface
+        and len(spec.requirements) <= 2
+        and not _FOCUSED_EXCLUDE_RE.search(corpus)
+    ):
+        return (
+            "focused",
+            ("minimal_diff", "failure_first"),
+            "narrow local library/CLI scope with single reliability axis",
+        )
+    return (
+        "full",
+        DEFAULT_ROUTE_AXES,
+        "multi-axis architectural or ambiguous product scope",
+    )
+
+
+def _stage_step_budget(max_steps: int, cap: int) -> int:
+    return min(max(1, max_steps), cap)
 
 
 class DirectionBlockedError(ValueError):
@@ -384,7 +525,7 @@ class DeliberationStage:
             workspace_root=self.workspace_root, actor=f"deliberation:proposer:{axis}",
             system_prompt=_PROPOSER_PROMPT, user_prompt=prompt, model_cls=RouteOption,
             trace_path=self._trace(run_id, f"proposer_{assigned_id}"),
-            max_steps=max_steps, transform=normalize,
+            max_steps=max_steps, disable_tools=True, transform=normalize,
         )
         return proposed, label
 
@@ -424,6 +565,7 @@ class DeliberationStage:
         options: Sequence[RouteOption],
         target_option_id: str | None = None,
         max_steps: int = 12,
+        tier: DeliberationTier = "full",
     ) -> DeliberationReview:
         """R2: cold-start read-only challenger checks facts, risks, and real divergences."""
         driver, model, _ = self._resolve_role_driver(
@@ -434,15 +576,43 @@ class DeliberationStage:
             default_kind="reviewer",
         )
         valid_ids = {opt.option_id for opt in options}
+        option_count = len(options)
+        max_per_option = _MAX_CHALLENGES_PER_OPTION
+        max_total = (
+            max_per_option
+            if target_option_id
+            else min(_MAX_TOTAL_CHALLENGES, max(1, option_count) * max_per_option)
+        )
+        max_blocking_per_option = _MAX_BLOCKING_PER_OPTION
+        max_divergences = 0 if option_count < 2 else _MAX_DIVERGENCES
+
         target_hint = (
             f"Focus challenges on target_option_id={target_option_id!r}, "
             "contrasting divergences against peers.\n"
             if target_option_id else ""
         )
+        divergence_rule = (
+            "There is only 1 route option, so set divergences to [] (empty list). "
+            "This is a surgical single-file scope: report ONLY genuine factual errors (with "
+            "path:line) or blocking correctness defects; return challenges=[] if none exist.\n"
+            if option_count < 2 or tier == "surgical"
+            else (
+                f"Limit divergences to at most {max_divergences} genuinely distinct "
+                "architectural axes.\n"
+            )
+        )
+        budget_hint = (
+            "Strict challenge budget (enforced deterministically):\n"
+            f"- At most {max_per_option} high-signal challenges per option_id.\n"
+            f"- At most {max_total} challenges total across all options.\n"
+            f"- At most {max_blocking_per_option} severity='blocking' challenge per option_id.\n"
+            "- Merge related concerns into one concise challenge instead of enumerating nits.\n"
+            f"{divergence_rule}"
+        )
         schema = json.dumps(DeliberationReview.model_json_schema(), ensure_ascii=False)
         opts_json = json.dumps([o.model_dump(mode="json") for o in options], ensure_ascii=False)
         prompt = (
-            f"Workspace root: {self.workspace_root}\n{target_hint}"
+            f"Workspace root: {self.workspace_root}\n{target_hint}{budget_hint}"
             f"RepoContextBrief:\n{repo_brief.model_dump_json(indent=2)}\n\n"
             f"Frozen GoalSpec:\n{spec.model_dump_json(indent=2)}\n\n"
             f"Candidate RouteOptions:\n{opts_json}\n\n"
@@ -459,6 +629,33 @@ class DeliberationStage:
                     f"challenge {c.challenge_id} must target {target_option_id}"
                     for c in review.challenges if c.target_option_id != target_option_id
                 )
+            if len(review.challenges) > max_total:
+                errors.append(
+                    f"too many challenges ({len(review.challenges)} > {max_total}); "
+                    "merge related issues and keep only the highest-signal items"
+                )
+            per_opt = Counter(c.target_option_id for c in review.challenges)
+            for oid, count in sorted(per_opt.items()):
+                if count > max_per_option:
+                    errors.append(
+                        f"option {oid} has {count} challenges (max {max_per_option}); consolidate"
+                    )
+            blocking_per_opt = Counter(
+                c.target_option_id
+                for c in review.challenges
+                if c.severity == CritiqueSeverity.BLOCKING
+            )
+            for oid, count in sorted(blocking_per_opt.items()):
+                if count > max_blocking_per_option:
+                    errors.append(
+                        f"option {oid} has {count} blocking challenges "
+                        f"(max {max_blocking_per_option}); downgrade non-fatal risks to warning "
+                        "or merge"
+                    )
+            if len(review.divergences) > max_divergences:
+                errors.append(
+                    f"too many divergences ({len(review.divergences)} > {max_divergences})"
+                )
             for div in review.divergences:
                 if unknown := [oid for oid in div.option_ids if oid not in valid_ids]:
                     errors.append(f"divergence {div.divergence_id} unknown {unknown}")
@@ -468,9 +665,13 @@ class DeliberationStage:
             driver=driver, driver_model=model, store=self.store, run_id=run_id,
             workspace_root=self.workspace_root, actor="deliberation:challenger",
             system_prompt=_CHALLENGER_PROMPT, user_prompt=prompt, model_cls=DeliberationReview,
-            trace_path=self._trace(run_id, "deliberation_challenger"), max_steps=max_steps,
+            trace_path=self._trace(run_id, "deliberation_challenger"),
+            max_steps=_stage_step_budget(max_steps, _CHALLENGER_STEP_CAP),
             max_validation_retries=2, validation_header="[CHALLENGE VALIDATION FAILED]",
-            validation_instruction="Fix invalid option ids or missing evidence.",
+            validation_instruction=(
+                "Fix invalid option ids, missing evidence, or challenge budget violations "
+                "by consolidating into concise high-signal items."
+            ),
             validator=check_targets,
         )
         for ch in review.challenges:
@@ -522,7 +723,7 @@ class DeliberationStage:
             workspace_root=self.workspace_root, actor=f"deliberation:proposer:{option.option_id}",
             system_prompt=_REVISER_PROMPT, user_prompt=prompt, model_cls=OptionRevision,
             trace_path=self._trace(run_id, f"reviser_{option.option_id}_r{revision_index}"),
-            max_steps=max_steps, max_validation_retries=2,
+            max_steps=max_steps, disable_tools=not bool(human_message), max_validation_retries=2,
             validation_header="[ANTI-HANDWAVING REVISION VALIDATION FAILED]",
             validation_instruction=(
                 "Answer every challenge and apply real structural changes when claiming 'revised'."
@@ -543,26 +744,34 @@ class DeliberationStage:
         options: Sequence[RouteOption],
         review: DeliberationReview,
         max_steps: int = 12,
+        require_substantive_challenge: bool = False,
     ) -> tuple[list[RouteOption], dict[str, list[OptionRevision]]]:
         """R3: run 1 round of blind per-option rebuttal against targeted challenges."""
-        challenged = [
-            (opt, ch)
-            for opt in options
-            if (ch := [c for c in review.challenges if c.target_option_id == opt.option_id])
-        ]
+        challenged: list[tuple[RouteOption, list[ChallengeItem]]] = []
+        for opt in options:
+            ch = [c for c in review.challenges if c.target_option_id == opt.option_id]
+            if not ch:
+                continue
+            if require_substantive_challenge and not any(
+                c.severity == CritiqueSeverity.BLOCKING or c.kind == "fact_verification"
+                for c in ch
+            ):
+                continue
+            challenged.append((opt, ch))
         if not challenged:
             return _apply_near_duplicate_warnings(options), {}
         self._emit(
             run_id, "deliberation.round_started",
             {"stage": "design_deliberation", "round_index": 1, "trigger": "rebuttal"},
         )
+        reviser_steps = _stage_step_budget(max_steps, _REVISER_STEP_CAP)
         with ThreadPoolExecutor(max_workers=len(challenged)) as pool:
             revised = list(
                 pool.map(
                     lambda pair: self._revise_single_option(
                         run_id=run_id, spec=spec, repo_brief=repo_brief, option=pair[0],
                         previous_struct=pair[0], challenges=pair[1],
-                        revision_index=pair[0].revision_index + 1, max_steps=max_steps,
+                        revision_index=pair[0].revision_index + 1, max_steps=reviser_steps,
                     ),
                     challenged,
                 )
@@ -576,7 +785,11 @@ class DeliberationStage:
         return _apply_near_duplicate_warnings([by_id[o.option_id] for o in options]), revisions
 
     def run_deliberation(
-        self, run_id: str, *, axes: Sequence[RouteAxis] = DEFAULT_ROUTE_AXES, max_steps: int = 12
+        self,
+        run_id: str,
+        *,
+        axes: Sequence[RouteAxis] | None = None,
+        max_steps: int = 12,
     ) -> DesignDeliberationState:
         """Execute Stage 2 R0->R1->R2->R3 and persist deliberation-design.json plus audit events."""
         spec = self._require_confirmed_spec(run_id)
@@ -584,16 +797,42 @@ class DeliberationStage:
             run_id, "deliberation.round_started",
             {"stage": "design_deliberation", "round_index": 0, "trigger": "initial"},
         )
-        brief = self.build_repo_brief(run_id, spec, max_steps=max_steps)
+        brief = self.build_repo_brief(
+            run_id, spec, max_steps=_stage_step_budget(max_steps, _BRIEF_STEP_CAP)
+        )
+        if axes is not None:
+            selected_axes = tuple(axes)
+            tier: DeliberationTier = (
+                "surgical"
+                if len(selected_axes) == 1
+                else ("focused" if len(selected_axes) == 2 else "full")
+            )
+            tier_reason = "explicit caller axes"
+        else:
+            tier, selected_axes, tier_reason = classify_deliberation_tier(spec, brief)
         options = self.propose_route_options(
-            run_id=run_id, spec=spec, repo_brief=brief, axes=axes, max_steps=max_steps
+            run_id=run_id,
+            spec=spec,
+            repo_brief=brief,
+            axes=selected_axes,
+            max_steps=_stage_step_budget(max_steps, _PROPOSER_STEP_CAP),
         )
         review = self.challenge_route_options(
-            run_id=run_id, spec=spec, repo_brief=brief, options=options, max_steps=max_steps
+            run_id=run_id,
+            spec=spec,
+            repo_brief=brief,
+            options=options,
+            max_steps=_stage_step_budget(max_steps, _CHALLENGER_STEP_CAP),
+            tier=tier,
         )
         revised_options, revisions = self.revise_route_options(
-            run_id=run_id, spec=spec, repo_brief=brief,
-            options=options, review=review, max_steps=max_steps,
+            run_id=run_id,
+            spec=spec,
+            repo_brief=brief,
+            options=options,
+            review=review,
+            max_steps=_stage_step_budget(max_steps, _REVISER_STEP_CAP),
+            require_substantive_challenge=(tier == "surgical"),
         )
         if self.store.get_run(run_id)["status"] == RunStatus.CANCELLED:
             raise ValueError(f"Run {run_id} was cancelled during deliberation")
@@ -608,6 +847,9 @@ class DeliberationStage:
             {
                 "stage": "design_deliberation", "round_index": round_idx,
                 "trigger": "rebuttal" if revisions else "initial",
+                "tier": tier,
+                "tier_reason": tier_reason,
+                "axes": list(selected_axes),
                 "option_count": len(revised_options),
                 "challenge_count": len(review.challenges),
                 "unresolved_blocking_ids": pending_blocking_challenge_ids(review.challenges),
@@ -837,7 +1079,9 @@ class DeliberationStage:
 __all__ = [
     "DEFAULT_ROUTE_AXES",
     "DeliberationStage",
+    "DeliberationTier",
     "DesignDeliberationState",
     "DirectionBlockedError",
     "RouteAxis",
+    "classify_deliberation_tier",
 ]

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -414,11 +415,48 @@ def _classify(
     )
 
 
+_MAX_DIRECTION_ABSORBED_POINTS = 5
+_MAX_DIRECTION_ADOPTED_DISPOSITIONS = 5
+_MAX_DIRECTION_REJECTED_TRADEOFFS = 3
+_MAX_DIRECTION_ITEM_CHARS = 220
+_MAX_DIRECTION_REASON_CHARS = 160
+
+
+def _truncate_inline(text: str, limit: int) -> str:
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _load_challenge_targets(run_dir: Path) -> dict[str, str]:
+    """Read optional challenge_id -> target_option_id map from Stage 2 deliberation artifact."""
+    path = run_dir / "deliberation-design.json"
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    challenges = (payload.get("review") or {}).get("challenges")
+    if not isinstance(challenges, list):
+        return {}
+    targets: dict[str, str] = {}
+    for item in challenges:
+        if isinstance(item, dict):
+            cid = item.get("challenge_id")
+            oid = item.get("target_option_id")
+            if isinstance(cid, str) and cid and isinstance(oid, str) and oid:
+                targets[cid] = oid
+    return targets
+
+
 def _format_direction_context(
     *,
     decision: DirectionDecision | None,
     selected_option: RouteOption | None,
     rejected_options: Sequence[RouteOption],
+    challenge_targets: Mapping[str, str] | None = None,
 ) -> str:
     if decision is None and selected_option is None:
         return ""
@@ -427,22 +465,92 @@ def _format_direction_context(
         lines.append(f"- decision_id: {decision.decision_id}")
         lines.append(f"- selected_option_id: {decision.selected_option_id}")
         if decision.absorbed_points:
-            absorbed = json.dumps(decision.absorbed_points, ensure_ascii=False)
-            lines.append(f"- absorbed_points: {absorbed}")
-        if decision.instructions:
-            lines.append(f"- human_instructions: {decision.instructions}")
-        if decision.dissent_dispositions:
-            lines.append(
-                "- dissent_dispositions: "
-                + json.dumps(
-                    [rec.model_dump(mode="json") for rec in decision.dissent_dispositions],
-                    ensure_ascii=False,
+            trimmed_points = [
+                _truncate_inline(pt, _MAX_DIRECTION_ITEM_CHARS)
+                for pt in decision.absorbed_points[:_MAX_DIRECTION_ABSORBED_POINTS]
+            ]
+            if len(decision.absorbed_points) > _MAX_DIRECTION_ABSORBED_POINTS:
+                omitted = len(decision.absorbed_points) - _MAX_DIRECTION_ABSORBED_POINTS
+                trimmed_points.append(
+                    f"({omitted} additional absorbed point(s) omitted for brevity)"
                 )
+            lines.append(f"- absorbed_points: {json.dumps(trimmed_points, ensure_ascii=False)}")
+        if decision.instructions:
+            lines.append(f"- human_instructions: {decision.instructions.strip()}")
+        if decision.dissent_dispositions:
+            target_map = challenge_targets or {}
+            absorbed_blob = "\n".join(decision.absorbed_points)
+            adopted: list[dict[str, str]] = []
+            other_route_adopted = 0
+            for rec in decision.dissent_dispositions:
+                if rec.disposition != "adopt":
+                    continue
+                target_opt = target_map.get(rec.challenge_id)
+                explicitly_absorbed = bool(
+                    re.search(
+                        rf"(?<![A-Za-z0-9_-]){re.escape(rec.challenge_id)}(?![A-Za-z0-9_-])",
+                        absorbed_blob,
+                    )
+                )
+                if (
+                    target_opt is not None
+                    and target_opt != decision.selected_option_id
+                    and not explicitly_absorbed
+                ):
+                    other_route_adopted += 1
+                    continue
+                adopted.append(
+                    {
+                        "challenge_id": rec.challenge_id,
+                        "reason": _truncate_inline(rec.reason, _MAX_DIRECTION_REASON_CHARS),
+                    }
+                )
+            accept_risk_count = sum(
+                1 for rec in decision.dissent_dispositions if rec.disposition == "accept_risk"
             )
+            deferred_count = sum(
+                1
+                for rec in decision.dissent_dispositions
+                if rec.disposition == "defer_out_of_scope"
+            )
+            if adopted:
+                lines.append(
+                    "- adopted_dissents: "
+                    + json.dumps(
+                        adopted[:_MAX_DIRECTION_ADOPTED_DISPOSITIONS],
+                        ensure_ascii=False,
+                    )
+                )
+            if accept_risk_count or deferred_count or other_route_adopted:
+                summary_parts = [
+                    f"accept_risk={accept_risk_count}",
+                    f"defer_out_of_scope={deferred_count}",
+                ]
+                if other_route_adopted:
+                    summary_parts.append(f"non_selected_route_adopted={other_route_adopted}")
+                lines.append(
+                    f"- non_adopted_dissents_summary: {', '.join(summary_parts)} "
+                    "(do NOT add modules or wrappers for non-selected, accepted-risk, or "
+                    "deferred items)"
+                )
     if selected_option is not None:
+        compact_selected = {
+            "option_id": selected_option.option_id,
+            "constraint_axis": selected_option.constraint_axis,
+            "summary": _truncate_inline(selected_option.summary, 280),
+            "target_paths": list(selected_option.target_paths),
+            "key_seams": list(selected_option.key_seams),
+            "assumptions": [
+                _truncate_inline(item, _MAX_DIRECTION_REASON_CHARS)
+                for item in selected_option.assumptions[:6]
+            ],
+            "tradeoffs": [
+                _truncate_inline(item, _MAX_DIRECTION_REASON_CHARS)
+                for item in selected_option.tradeoffs[:4]
+            ],
+        }
         lines.append(
-            "- selected_route: "
-            + json.dumps(selected_option.model_dump(mode="json"), ensure_ascii=False)
+            "- selected_route: " + json.dumps(compact_selected, ensure_ascii=False)
         )
     if rejected_options:
         lines.append(
@@ -452,8 +560,11 @@ def _format_direction_context(
                     {
                         "option_id": opt.option_id,
                         "constraint_axis": opt.constraint_axis,
-                        "summary": opt.summary,
-                        "tradeoffs": opt.tradeoffs,
+                        "summary": _truncate_inline(opt.summary, 180),
+                        "tradeoffs": [
+                            _truncate_inline(t, _MAX_DIRECTION_REASON_CHARS)
+                            for t in opt.tradeoffs[:_MAX_DIRECTION_REJECTED_TRADEOFFS]
+                        ],
                         "invalidated": opt.invalidated,
                     }
                     for opt in rejected_options
@@ -461,6 +572,11 @@ def _format_direction_context(
                 ensure_ascii=False,
             )
         )
+    lines.append(
+        "- cohesion_guard: Implement adopted points as internal invariants, state transitions, "
+        "or transaction guards inside deep cohesive modules; do NOT split a single-transaction "
+        "core into extra modules or pass-through wrappers just to mirror individual challenges."
+    )
     return "\n".join(lines) + "\n\n"
 
 
@@ -624,12 +740,12 @@ class DesignStage:
             decision=decision,
             selected_option=selected_option,
             rejected_options=rejected_options,
+            challenge_targets=_load_challenge_targets(self._run_dir(run_id)),
         )
         base_prompt = (
             f"Workspace root: {self.workspace_root}\n"
             f"{inventory}\n"
             f"Frozen GoalSpec:\n{spec.model_dump_json(indent=2)}\n\n"
-            f"GoalSpec markdown:\n{spec.to_markdown()}\n"
             f"{deliberation_block}"
             f"Set spec_id='{spec.spec_id}' and spec_hash='{spec.content_hash}'.\n"
             f"Return DesignSpec JSON matching schema:\n{schema_json}"

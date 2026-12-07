@@ -271,3 +271,256 @@ def test_heterogeneous_role_drivers_and_read_only_hard_boundary(tmp_path: Path) 
     assert len(blocked) == 3 and all("BLOCKED:" in r and "read-only" in r for r in blocked)
     assert not (tmp_path / "p.py").exists() and not (tmp_path / "p.txt").exists()
     assert target.read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_stage1_engineering_critique_retries_until_evidence_refs_grounded(tmp_path: Path) -> None:
+    src_file = tmp_path / "src" / "service.py"
+    src_file.parent.mkdir(parents=True)
+    src_file.write_text("def handle_feed():\n    return []\n", encoding="utf-8")
+
+    eng_attempts = 0
+
+    def responder(msgs: Sequence[pb.ChatMessage], _t: Sequence[pb.ToolSpec]) -> pb.LLMResponse:
+        nonlocal eng_attempts
+        role = _role(msgs)
+        if role != "engineering":
+            return pb.LLMResponse(content='{"notes": [], "choices": [], "code_conflicts": []}')
+        eng_attempts += 1
+        if eng_attempts == 1:
+            return pb.LLMResponse(
+                content=_j(
+                    notes=[
+                        {
+                            "id": "E1",
+                            "perspective": "engineering",
+                            "severity": "warning",
+                            "summary": "Feed handler returns empty list without pagination",
+                            "evidence_refs": [],
+                        }
+                    ]
+                )
+            )
+        return pb.LLMResponse(
+            content=_j(
+                notes=[
+                    {
+                        "id": "E1",
+                        "perspective": "engineering",
+                        "severity": "warning",
+                        "summary": "Feed handler returns empty list without pagination",
+                        "evidence_refs": ["src/service.py:1"],
+                    }
+                ]
+            )
+        )
+
+    _, rid, stage = _setup(tmp_path, responder=responder)
+    updated = stage.critique_spec(run_id=rid, aggregate=True)
+
+    assert eng_attempts == 2
+    assert any(
+        note.id == "E1" and note.evidence_refs == ["src/service.py:1"]
+        for note in updated.minority_notes
+    )
+
+
+def test_stage1_critique_rejects_out_of_bounds_line_number(tmp_path: Path) -> None:
+    src_file = tmp_path / "app.py"
+    src_file.write_text("VALUE = 1\n", encoding="utf-8")
+
+    eng_attempts = 0
+
+    def responder(msgs: Sequence[pb.ChatMessage], _t: Sequence[pb.ToolSpec]) -> pb.LLMResponse:
+        nonlocal eng_attempts
+        if _role(msgs) != "engineering":
+            return pb.LLMResponse(content='{"notes": [], "choices": [], "code_conflicts": []}')
+        eng_attempts += 1
+        ref = "app.py:999" if eng_attempts == 1 else "app.py:1"
+        return pb.LLMResponse(
+            content=_j(
+                notes=[
+                    {
+                        "id": "E-OOB",
+                        "perspective": "engineering",
+                        "severity": "warning",
+                        "summary": "Constant must stay immutable",
+                        "evidence_refs": [ref],
+                    }
+                ]
+            )
+        )
+
+    _, rid, stage = _setup(tmp_path, responder=responder)
+    updated = stage.critique_spec(run_id=rid, aggregate=True)
+
+    assert eng_attempts == 2
+    assert any(
+        note.id == "E-OOB" and note.evidence_refs == ["app.py:1"]
+        for note in updated.minority_notes
+    )
+
+
+def test_stage1_deliberation_caps_notes_and_routes_blocked_align_through_critic(
+    tmp_path: Path,
+) -> None:
+    wf = gl.load_workflow("deliberative_blueprint")
+    align_router = next(r for r in wf.routers if r.at == "align")
+    assert align_router.rules["blocked"] == "critic"
+
+    prod_attempts = 0
+
+    def responder(msgs: Sequence[pb.ChatMessage], _t: Sequence[pb.ToolSpec]) -> pb.LLMResponse:
+        nonlocal prod_attempts
+        if _role(msgs) != "product":
+            return pb.LLMResponse(content='{"notes": [], "choices": [], "code_conflicts": []}')
+        prod_attempts += 1
+        if prod_attempts == 1:
+            return pb.LLMResponse(
+                content=_j(
+                    notes=[
+                        {
+                            "id": f"P{idx}",
+                            "perspective": "product",
+                            "severity": "warning",
+                            "summary": f"Redundant scope nit #{idx}",
+                        }
+                        for idx in range(1, 4)
+                    ]
+                )
+            )
+        return pb.LLMResponse(
+            content=_j(
+                notes=[
+                    {
+                        "id": "P1",
+                        "perspective": "product",
+                        "severity": "warning",
+                        "summary": "Consolidated scope boundary note",
+                    }
+                ]
+            )
+        )
+
+    _, rid, stage = _setup(tmp_path, responder=responder)
+    updated = stage.critique_spec(run_id=rid, aggregate=True)
+
+    assert prod_attempts == 2
+    assert len(updated.minority_notes) == 1
+
+
+def test_stage1_deliberation_degrades_gracefully_and_preserves_gate_spec(tmp_path: Path) -> None:
+    blocked_spec = _seed().model_copy(
+        update={
+            "open_ambiguities": [
+                c.AmbiguityItem(
+                    id="AMB-1",
+                    question="Allow guest posting?",
+                    impact="Changes auth flow",
+                    options=["Yes", "No"],
+                    blocking=True,
+                )
+            ]
+        }
+    )
+
+    def responder(msgs: Sequence[pb.ChatMessage], _t: Sequence[pb.ToolSpec]) -> pb.LLMResponse:
+        joined = "\n".join(m.content for m in msgs)
+        if "Requirements Alignment Architect" in msgs[0].content:
+            return pb.LLMResponse(content=blocked_spec.model_dump_json())
+        if "perspective='product'" in joined:
+            return pb.LLMResponse(
+                content=_j(
+                    notes=[
+                        {
+                            "id": "P1",
+                            "perspective": "product",
+                            "severity": "warning",
+                            "summary": "Minor nit one",
+                        },
+                        {
+                            "id": "P2",
+                            "perspective": "product",
+                            "severity": "warning",
+                            "summary": "Minor nit two",
+                        },
+                        {
+                            "id": "P3",
+                            "perspective": "product",
+                            "severity": "blocking",
+                            "summary": "Critical missing retention policy",
+                        },
+                    ]
+                )
+            )
+        return pb.LLMResponse(content='{"notes": [], "choices": [], "code_conflicts": []}')
+
+    store = RunStore(tmp_path / "olympus.db")
+    rid = store.create_run(title="degrade-test", workflow_name="deliberative_blueprint")
+    wf = gl.load_workflow("deliberative_blueprint")
+    graph = gl.build_graph(wf)
+    runtime = gl.WorkflowRuntime(
+        store=store,
+        provider=pb.MockLLMProvider(responder=responder),
+        workspace_root=tmp_path,
+        artifacts_root=tmp_path / "runs",
+    )
+
+    paused = run_graph(
+        graph,
+        {"_runtime": runtime, "run_id": rid, "raw_input": "Build feed app"},
+        start_from="align",
+    )
+    assert paused["_paused_node"] == "gate_spec"
+    spec = store.get_run(rid)["spec"]
+    assert spec is not None
+    assert any(amb.id == "AMB-1" for amb in spec.open_ambiguities)
+    assert len(spec.minority_notes) == 2
+    assert any(
+        n.id == "P3" and n.severity == c.CritiqueSeverity.BLOCKING for n in spec.minority_notes
+    )
+    degraded_events = [
+        ev for ev in store.list_events(rid) if ev.event_type == "align.critique_validation_degraded"
+    ]
+    assert len(degraded_events) == 1
+
+
+def test_non_aggregate_critique_prompt_omits_deliberation_caps(tmp_path: Path) -> None:
+    seen_system_prompts: list[str] = []
+
+    def responder(msgs: Sequence[pb.ChatMessage], _t: Sequence[pb.ToolSpec]) -> pb.LLMResponse:
+        seen_system_prompts.append(msgs[0].content)
+        if _role(msgs) == "product":
+            return pb.LLMResponse(
+                content=_j(
+                    notes=[
+                        {
+                            "id": "P1",
+                            "perspective": "product",
+                            "severity": "warning",
+                            "summary": "Note one",
+                        },
+                        {
+                            "id": "P2",
+                            "perspective": "product",
+                            "severity": "warning",
+                            "summary": "Note two",
+                        },
+                        {
+                            "id": "P3",
+                            "perspective": "product",
+                            "severity": "blocking",
+                            "summary": "Blocking note three",
+                        },
+                    ]
+                )
+            )
+        return pb.LLMResponse(content='{"notes": [], "choices": [], "code_conflicts": []}')
+
+    _, rid, stage = _setup(tmp_path, responder=responder)
+    updated = stage.critique_spec(run_id=rid, aggregate=False)
+
+    assert all("at most 2" not in prompt for prompt in seen_system_prompts)
+    assert len(updated.minority_notes) == 3
+    assert any(
+        n.id == "P3" and n.severity == c.CritiqueSeverity.BLOCKING for n in updated.minority_notes
+    )
