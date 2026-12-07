@@ -15,6 +15,7 @@ export function DesignArchitecture({ design, projection, active, table, onTask, 
 }) {
   const t = useT();
   const [graph, setGraph] = useState(true);
+  const [showDependencies, setShowDependencies] = useState(true);
   const [selection, setSelection] = useState<ArchitectureSelection | undefined>(
     initialModuleId ? { kind: "module", id: initialModuleId } : undefined,
   );
@@ -50,11 +51,13 @@ export function DesignArchitecture({ design, projection, active, table, onTask, 
     </header>
     {!graph ? table : active && <div className="architecture-grid">
       <div className="architecture-canvas">
-        <div className="architecture-legend">
-          <span aria-hidden="true">→</span>{t("箭头由接口提供模块指向调用模块。")}
-        </div>
+        {structure.edges.length > 0 && <label className="architecture-dependencies">
+          <input type="checkbox" checked={showDependencies}
+            onChange={event => setShowDependencies(event.currentTarget.checked)} />
+          {t("显示依赖线")}
+        </label>}
         {structure.nodes.length ? <ArchitectureGraphHost runId={projection.run_id} nodes={structure.nodes}
-          edges={structure.edges} selection={selection} onSelect={setSelection} />
+          edges={structure.edges} showDependencies={showDependencies} selection={selection} onSelect={setSelection} />
           : <Notice>{t("此规格尚未记录可绘制的模块。")}</Notice>}
       </div>
       <section className="architecture-details" aria-labelledby="architecture-detail-title">
@@ -78,7 +81,7 @@ export function DesignArchitecture({ design, projection, active, table, onTask, 
           </label>
         </header>
         {!module && !contract && <p className="architecture-empty">
-          {t("在图中选择模块或接口，即可查看对应的设计和任务。")}
+          {t("点击图中的模块，或从上方选择接口，查看设计和任务。")}
         </p>}
         {module && <>
           <div className="architecture-inspector-section">

@@ -1,12 +1,10 @@
 import { useMemo } from "react";
-import { EdgeLabelRenderer, Handle, Position, type Edge, type EdgeProps, type EdgeTypes, type Node,
-  type NodeProps, type NodeTypes } from "@xyflow/react";
+import { Handle, Position, type EdgeTypes, type Node, type NodeProps, type NodeTypes } from "@xyflow/react";
 
 import { useT } from "../../i18n";
 import { GraphCanvas, frameHeight, useMarkerPrefix } from "../canvas/GraphCanvas";
 import { useGraphIsland } from "../canvas/useGraphIsland";
-import { OrthogonalEdge, type OrthogonalEdgeData } from "../edges/OrthogonalEdge";
-import { roundedPolylinePath, type Point } from "../geometry";
+import { OrthogonalEdge, type OrthogonalEdgeType } from "../edges/OrthogonalEdge";
 import type { IslandController } from "../island";
 import { CARD_W, cardHeights, layeredGeometry, runElk, type Geometry, type LayoutMode } from "../layout/shared";
 import type { ArchitectureGraphProps } from "../types";
@@ -20,9 +18,6 @@ type ModuleNode = Node<{
   relation?: "related" | "dim";
   select: () => void;
 }, "module">;
-type InterfaceEdge = Edge<OrthogonalEdgeData & {
-  contract: string; active: boolean; select: () => void;
-}, "contract">;
 
 async function layoutArchitecture({ nodes, edges }: Structure, signature: string): Promise<Layout> {
   const heights = cardHeights(nodes, edges);
@@ -64,47 +59,10 @@ function ModuleCard({ id, data }: NodeProps<ModuleNode>) {
   </div>;
 }
 
-function labelPoint(points: Point[]): Point {
-  let best = 0;
-  let center = points[0];
-  for (let i = 1; i < points.length; i++) {
-    const [from, to] = [points[i - 1], points[i]];
-    const score = Math.hypot(to.x - from.x, to.y - from.y) + (from.y === to.y ? 44 : 0);
-    if (score <= best) continue;
-    best = score;
-    center = from.y === to.y
-      ? { x: (from.x + to.x) / 2, y: from.y - 20 }
-      : { x: from.x, y: (from.y + to.y) / 2 };
-  }
-  return center;
-}
-
-function ContractLink(props: EdgeProps<InterfaceEdge>) {
-  const t = useT();
-  const data = props.data;
-  if (!data || data.points.length < 2) return null;
-  const center = labelPoint(data.points);
-  const name = t("接口 {id} · {provider} → {consumer}", {
-    id: data.contract, provider: props.source, consumer: props.target,
-  });
-  return <>
-    <OrthogonalEdge {...props} type="orthogonal" />
-    <path className="ag-design-edge-hit nopan" d={roundedPolylinePath(data.points)}
-      onClick={data.select} aria-hidden="true" />
-    <EdgeLabelRenderer>
-      <button type="button" className="btn ag-design-link nodrag nopan"
-        style={{ left: center.x, top: center.y }} title={name} aria-label={name}
-        aria-pressed={data.active} data-lineage={data.lineage} onClick={data.select}>
-        <span>{data.contract}</span>
-      </button>
-    </EdgeLabelRenderer>
-  </>;
-}
-
 const moduleTypes: NodeTypes = { module: ModuleCard };
-const interfaceTypes: EdgeTypes = { contract: ContractLink };
+const dependencyTypes: EdgeTypes = { orthogonal: OrthogonalEdge };
 
-export function ArchitectureGraph({ runId, nodes, edges, selection, onSelect, controller }:
+export function ArchitectureGraph({ runId, nodes, edges, showDependencies, selection, onSelect, controller }:
   ArchitectureGraphProps & { controller: IslandController }) {
   const t = useT();
   const prefix = useMarkerPrefix();
@@ -115,7 +73,7 @@ export function ArchitectureGraph({ runId, nodes, edges, selection, onSelect, co
   const related = new Set(selection?.kind === "module" ? [selection.id] : []);
   const relatedEdges = new Set<string>();
   for (const edge of edges) {
-    if (selection?.kind === "interface" ? edge.contract === selection.id
+    if (selection?.kind === "interface" ? edge.contracts.includes(selection.id)
       : edge.source === selection?.id || edge.target === selection?.id) {
       relatedEdges.add(edge.id);
       related.add(edge.source);
@@ -132,22 +90,20 @@ export function ArchitectureGraph({ runId, nodes, edges, selection, onSelect, co
       select: () => onSelect({ kind: "module", id: node.id }),
     },
   })) : [];
-  const contractEdges: InterfaceEdge[] = current ? edges.map(edge => {
+  const dependencyEdges: OrthogonalEdgeType[] = current && showDependencies ? edges.map(edge => {
     const focused = relatedEdges.has(edge.id);
     const tone = focused ? "critical" : "default";
     return {
-      id: edge.id, source: edge.source, target: edge.target, type: "contract", zIndex: focused ? 1 : 0,
+      id: edge.id, source: edge.source, target: edge.target, type: "orthogonal", zIndex: focused ? 1 : 0,
       data: {
-        contract: edge.contract, points: current.routes.get(edge.id) ?? [],
+        points: current.routes.get(edge.id) ?? [],
         tone, markerId: prefix + "-" + tone,
         lineage: relatedEdges.size > 0 && !focused ? "dim" : undefined,
-        active: selection?.kind === "interface" && selection.id === edge.contract,
-        select: () => onSelect({ kind: "interface", id: edge.contract }),
       },
     };
   }) : [];
   return <GraphCanvas graph="architecture" layout={current}
     height={frameHeight(current?.height ?? 0, 280, 480)} minFitZoom={0.56}
-    ariaLabel={t("模块与接口关系图")} nodes={moduleNodes} edges={contractEdges}
-    nodeTypes={moduleTypes} edgeTypes={interfaceTypes} markerPrefix={prefix} controller={controller} />;
+    ariaLabel={t("模块与接口关系图")} nodes={moduleNodes} edges={dependencyEdges}
+    nodeTypes={moduleTypes} edgeTypes={dependencyTypes} markerPrefix={prefix} controller={controller} />;
 }

@@ -1333,6 +1333,11 @@ def _save_architecture_graph_fixture(store):
                 "data_entity_refs": ["BookStock"], "error_cases": ["BOOK_NOT_FOUND"],
             },
             {
+                "id": "I-STOCK", "provider_module_id": "CATALOG",
+                "consumer_module_ids": ["RESERVATION"],
+                "protocol": "python", "signature": "read_stock(book_id: str) -> int",
+            },
+            {
                 "id": "I-RESERVE", "provider_module_id": "RESERVATION",
                 "consumer_module_ids": ["NOTIFY"],
                 "protocol": "python", "signature": "get_reservation(id: str) -> Reservation",
@@ -1535,7 +1540,9 @@ def test_architecture_graph_opens_bound_module_interface_and_task_evidence(workb
     expect(table).to_have_attribute("aria-pressed", "false")
     expect(graph).to_have_attribute("data-layout", "elk", timeout=20_000)
     expect(section.get_by_role("table")).to_have_count(0)
-    expect(section).to_contain_text("3 modules · 3 interfaces")
+    expect(section).to_contain_text("3 modules · 4 interfaces")
+    expect(graph.locator(".ag-edge")).to_have_count(2)
+    expect(graph.locator(".ag-design-link")).to_have_count(0)
     catalog = graph.locator('[data-module-id="CATALOG"]')
     expect(catalog).to_contain_text("R1")
     catalog.press("Enter")
@@ -1548,10 +1555,15 @@ def test_architecture_graph_opens_bound_module_interface_and_task_evidence(workb
     expect(details.get_by_role("button", name="Open task T01")).to_be_visible()
     expect(details.get_by_role("button", name="Open task T03")).to_have_count(0)
 
-    edge = graph.get_by_role("button", name="Interface I-AVAIL · CATALOG → RESERVATION")
-    edge.click()
-    expect(edge).to_have_attribute("aria-pressed", "true")
-    arrow = graph.locator('[data-edge-source="CATALOG"][data-edge-target="RESERVATION"] path')
+    picker = details.get_by_label("Find a module or interface")
+    picker.select_option("interface:I-STOCK")
+    expect(details).to_contain_text("read_stock(book_id: str) -> int")
+    dependency = graph.locator('[data-edge-source="CATALOG"][data-edge-target="RESERVATION"]')
+    expect(dependency).to_have_count(1)
+    expect(dependency).to_have_attribute("data-tone", "critical")
+
+    picker.select_option("interface:I-AVAIL")
+    arrow = dependency.locator("path")
     expect(arrow).to_have_attribute("marker-end", re.compile(r"^url\(#ag-arrow-"))
     for value in (
         "get_availability(book_id: str) -> BookStock", "available: int", "BOOK_NOT_FOUND",
@@ -1568,10 +1580,22 @@ def test_architecture_graph_opens_bound_module_interface_and_task_evidence(workb
     assert desktop_graph["x"] + desktop_graph["width"] <= desktop_details["x"]
     page.locator("#theme-toggle").click()
     expect(page.locator("html")).to_have_attribute("data-theme", "dark")
-    expect(edge).to_have_attribute("aria-pressed", "true")
+    expect(picker).to_have_value("interface:I-AVAIL")
     accent = _token(page, "--accent")
     expect(arrow).to_have_css("stroke", accent)
     expect(graph.locator('.ag-arrow[data-tone="critical"] path')).to_have_css("fill", accent)
+    toggle = section.get_by_role("checkbox", name="Show dependency lines")
+    transform = graph.locator(".react-flow__viewport")
+    before_toggle = transform.get_attribute("style")
+    toggle.uncheck()
+    expect(graph.locator(".ag-edge")).to_have_count(0)
+    expect(graph.locator("[data-module-id]")).to_have_count(3)
+    expect(picker).to_have_value("interface:I-AVAIL")
+    expect(task).to_be_visible()
+    assert transform.get_attribute("style") == before_toggle
+    toggle.check()
+    expect(graph.locator(".ag-edge")).to_have_count(2)
+
     page.set_viewport_size({"width": 860, "height": 900})
     narrow_graph = graph.bounding_box()
     narrow_details = details.bounding_box()
@@ -1580,7 +1604,6 @@ def test_architecture_graph_opens_bound_module_interface_and_task_evidence(workb
     expect(task).to_be_visible()
     page.set_viewport_size({"width": 1600, "height": 1000})
 
-    picker = details.get_by_label("Find a module or interface")
     picker.select_option("interface:I-PUBLIC")
     expect(details).to_contain_text("GET /catalog")
     expect(details).to_contain_text("No internal callers recorded")
@@ -1590,7 +1613,7 @@ def test_architecture_graph_opens_bound_module_interface_and_task_evidence(workb
     expect(section.get_by_role("table").first).to_be_visible()
     expect(graph).to_have_count(0)
     show_graph.click()
-    edge.click()
+    picker.select_option("interface:I-AVAIL")
     task.click()
     expect(page.locator("#dock-title")).to_have_text("T02 · 接入可借查询")
     expect(page.locator("#dock")).to_contain_text("查不到图书时返回 BOOK_NOT_FOUND")
