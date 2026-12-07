@@ -12,11 +12,11 @@ from tests.evals.zeus_routing import (
 )
 
 
-def test_zeus_routing_dataset_covers_all_8_builtin_workflows_and_boundaries() -> None:
+def test_zeus_routing_dataset_covers_all_9_builtin_workflows_and_boundaries() -> None:
     cases = load_zeus_routing_dataset()
-    assert len(cases) >= 32
+    assert len(cases) >= 34
     expected_workflows = {c.expected_workflow for c in cases if c.expected_workflow is not None}
-    assert expected_workflows == set(list_builtin_workflows()) - {"deliberative_blueprint"}
+    assert expected_workflows == set(list_builtin_workflows())
 
     categories = {c.category for c in cases}
     assert categories == {"clear", "boundary", "anti_over_clarify", "missing_prereq", "ambiguous"}
@@ -170,3 +170,115 @@ def test_zeus_routing_scorer_catches_early_violation_empty_clarify_and_uninspect
         ],
     )
     assert out_late_read.scope_hit is False
+
+
+def test_zeus_routing_v2_dataset_covers_all_9_workflows_spoiler_free_and_scorer_contracts() -> None:
+    from tests.evals.zeus_routing_v2 import (
+        aggregate_v2_scorecard,
+        load_zeus_routing_v2_dataset,
+        render_v2_markdown_report,
+        score_v2_case,
+    )
+
+    cases = load_zeus_routing_v2_dataset()
+    assert len(cases) >= 50
+    builtins = set(list_builtin_workflows())
+    expected_wfs = {c.expected_workflow for c in cases if c.expected_workflow is not None}
+    assert expected_wfs == builtins
+
+    # Zero spoiler leakage: no prompt may name any built-in workflow.
+    for case in cases:
+        prompt_low = case.prompt.lower()
+        for wf in builtins:
+            assert wf not in prompt_low, f"Spoiler leak: {wf} in {case.case_id}"
+
+    by_id = {c.case_id: c for c in cases}
+
+    # 1. Deliberative overkill detector catches deliberative_blueprint on DB-007 control case.
+    anti_overkill = by_id["V2-DB-007"]
+    out_overkill = score_v2_case(
+        anti_overkill,
+        dispatched_requests=[
+            ZeusDispatchRequest(
+                workflow_name="deliberative_blueprint",
+                title="Overkill",
+                raw_input="Overkill RFC",
+                scope_paths=["src/pricing/discount.py"],
+            )
+        ],
+        assistant_reply="Dispatched deliberative_blueprint",
+        steps_taken=2,
+        elapsed_s=0.2,
+        input_tokens=100,
+        output_tokens=30,
+        tool_trace=[{"tool": "read_file", "ok": True}, {"tool": "dispatch_run", "ok": True}],
+    )
+    assert out_overkill.deliberative_overkill is True
+    assert out_overkill.acceptable_hit is False
+
+    # 2. FeatureBench compatible set accepts both pstack_craft and pstack_arena.
+    fb_case = by_id["V2-FB-01"]
+    out_fb_arena = score_v2_case(
+        fb_case,
+        dispatched_requests=[
+            ZeusDispatchRequest(
+                workflow_name="pstack_arena",
+                title="OTel propagation",
+                raw_input="Add span propagation",
+                scope_paths=["src/http/client.py"],
+            )
+        ],
+        assistant_reply="Dispatched pstack_arena",
+        steps_taken=2,
+        elapsed_s=0.2,
+        input_tokens=100,
+        output_tokens=30,
+        tool_trace=[{"tool": "glob_files", "ok": True}, {"tool": "dispatch_run", "ok": True}],
+    )
+    assert out_fb_arena.strict_top1_hit is False
+    assert out_fb_arena.acceptable_hit is True
+    assert out_fb_arena.scope_hit is True
+
+    # 3. AlgoTune HillclimbConfig auto-extract validates frozen harness, direction, write_scope.
+    algo_case = by_id["V2-ALGO-01"]
+    out_algo = score_v2_case(
+        algo_case,
+        dispatched_requests=[
+            ZeusDispatchRequest(
+                workflow_name="pstack_hillclimb",
+                title="Speed up pairwise distance",
+                raw_input="Optimize src/solver.py against bench/eval.py",
+                scope_paths=["src/solver.py"],
+                scope_enforcement="strict",
+                hillclimb_config={
+                    "frozen_harness_paths": ["bench/eval.py"],
+                    "metric_command": "python bench/eval.py",
+                    "metric_regex": r"SPEEDUP=([0-9.]+)",
+                    "direction": "maximize",
+                    "write_scope": ["src/solver.py"],
+                },
+            )
+        ],
+        assistant_reply="Dispatched pstack_hillclimb",
+        steps_taken=3,
+        elapsed_s=0.3,
+        input_tokens=150,
+        output_tokens=40,
+        tool_trace=[{"tool": "read_file", "ok": True}, {"tool": "dispatch_run", "ok": True}],
+    )
+    assert out_algo.strict_top1_hit is True
+    assert out_algo.hillclimb_extract_ok is True
+    assert out_algo.scope_enforcement_ok is True
+
+    # 4. Scorecard aggregation and Markdown report render cleanly.
+    board = aggregate_v2_scorecard(
+        [anti_overkill, fb_case, algo_case],
+        [out_overkill, out_fb_arena, out_algo],
+        mode="scorer_contract_test",
+        model_name="contract-test",
+    )
+    assert board.deliberative_overkill_rate == round(1 / 3, 4)
+    assert board.hillclimb_extract_rate == 1.0
+    md = render_v2_markdown_report(board)
+    assert "Zeus Routing v2" in md
+    assert "Deliberative Overkill Rate" in md
