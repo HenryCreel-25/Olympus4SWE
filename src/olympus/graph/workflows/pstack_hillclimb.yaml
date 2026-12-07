@@ -6,6 +6,10 @@ description: >-
   with atomic host promotion (Argus).
 family: pstack
 autonomy: autonomous_hard_stops
+cost_tier: high
+routing_cue: >-
+  Scalar metric optimization with an in-repo frozen benchmark script (requires valid
+  HillclimbConfig with frozen_harness_paths disjoint from write_scope).
 applicable_scenarios:
   - measurable performance optimization with a frozen benchmark harness
   - latency, throughput, operation-count, or build-time reduction against a deterministic metric

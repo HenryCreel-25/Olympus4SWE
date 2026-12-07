@@ -7,6 +7,10 @@ description: >-
   approved TaskPlan.
 family: sdlc
 autonomy: gated
+cost_tier: very_high
+routing_cue: >-
+  Blueprint Tier 3 (read-only, ~3.8x cost): multi-perspective GoalSpec + competing-route R0-R3
+  RFC debate ONLY for high-uncertainty or contested structural tradeoffs; NEVER for small fixes.
 applicable_scenarios:
   - high-uncertainty or ambiguous product scopes needing multi-perspective GoalSpec validation
   - architecture RFCs and module design where competing structural routes carry distinct tradeoffs

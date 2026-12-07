@@ -9,12 +9,12 @@ from typing import Annotated
 import typer
 
 from olympus.cli.session_cmd import build_session_provider
-from olympus.core.contracts import ZeusDispatchedRun
 from olympus.core.store import NotFoundError, RunStore
 from olympus.providers.base import ProviderError
 from olympus.session.contracts import GatePolicyName, StepMode
-from olympus.session.runner import SessionConfig, SessionRunner, resolve_state_dir
-from olympus.session.zeus import ZeusConfig, ZeusDispatchRequest, ZeusService
+from olympus.session.executor import RunExecutionManager
+from olympus.session.runner import SessionConfig, resolve_state_dir
+from olympus.session.zeus import ScopeEnforcement, ZeusConfig, ZeusService
 
 zeus_app = typer.Typer(
     name="zeus",
@@ -77,11 +77,50 @@ def cmd_ask(
         typer.Option(
             "--record-only/--execute",
             help=(
-                "When --execute (default), start dispatched runs via SessionRunner up to "
-                "handoff/completion. Pass --record-only to persist run records without executing."
+                "When --execute (default), dispatch runs via headless RunExecutionManager. "
+                "Pass --record-only to persist run records without executing."
             ),
         ),
     ] = False,
+    wait: Annotated[
+        bool,
+        typer.Option(
+            "--wait/--async",
+            help=(
+                "When --async (default), return immediately with queued run IDs while runs "
+                "execute in detached background workers. Pass --wait to block until completion "
+                "or human-gate pause."
+            ),
+        ),
+    ] = False,
+    max_dispatches: Annotated[
+        int,
+        typer.Option(
+            "--max-dispatches",
+            min=1,
+            max=10,
+            help="Maximum downstream runs Zeus may dispatch in a single turn.",
+        ),
+    ] = 2,
+    scope_enforcement: Annotated[
+        ScopeEnforcement | None,
+        typer.Option(
+            "--scope-enforcement",
+            help="Optional caller-locked scope mode ('advisory' or 'strict').",
+        ),
+    ] = None,
+    stage_driver: Annotated[
+        str | None,
+        typer.Option("--stage-driver", help="Optional external driver for stage turns."),
+    ] = None,
+    worker_driver: Annotated[
+        str | None,
+        typer.Option("--worker-driver", help="Optional external driver for coding workers."),
+    ] = None,
+    reviewer_driver: Annotated[
+        str | None,
+        typer.Option("--reviewer-driver", help="Optional external driver for reviewers."),
+    ] = None,
     step_mode: Annotated[
         StepMode,
         typer.Option("--step-mode", help="Step mode when --execute is enabled."),
@@ -107,67 +146,67 @@ def cmd_ask(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
+    resolved_thread = (
+        store.get_zeus_thread(thread_id)
+        if thread_id is not None
+        else store.get_or_create_zeus_thread(workspace_root=root)
+    )
+    if thread_id is not None and resolved_thread is None:
+        typer.echo(f"Error: Zeus thread '{thread_id}' not found", err=True)
+        raise typer.Exit(code=1)
+    active_thread_id = resolved_thread.thread_id if resolved_thread is not None else None
+
+    executor = RunExecutionManager(
+        mode="thread" if wait else "subprocess",
+        state_dir=resolved_state,
+    )
     dispatcher = None
     if not record_only:
-
-        def _exec_dispatch(req: ZeusDispatchRequest) -> ZeusDispatchedRun:
-            runner = SessionRunner(
-                SessionConfig(
-                    workspace_root=root,
-                    state_dir=resolved_state,
-                    workflow=req.workflow_name,
-                    gate_policy=gate_policy,
-                    step_mode=step_mode,
-                    provider=provider or "auto",
-                    model=model,
-                    base_url=base_url,
-                    workspace_mode=req.workspace_mode,
-                    task_type=req.task_type,
-                    base_ref=req.base_ref,
-                    scope_paths=list(req.scope_paths),
-                    hillclimb_config=req.hillclimb_config,
-                    provider_builder=build_session_provider,
-                    metadata={
-                        "dispatched_by": "zeus",
-                        "zeus_rationale": req.rationale,
-                    },
-                )
-            )
-            env = runner.start(
-                goal=req.raw_input,
-                title=req.title,
-                constraints=list(req.constraints),
-                hillclimb_config=req.hillclimb_config,
-                zeus_turn_fence=req.turn_fence,
-            )
-            return ZeusDispatchedRun(
-                run_id=env.run_id or "failed",
-                title=req.title,
-                workflow_name=env.workflow or req.workflow_name,
-                workflow_family=req.workflow_family,
-                dispatch_mode=req.dispatch_mode,
-                status=env.status.value,
-                scope_paths=list(req.scope_paths),
-                rationale=req.rationale,
-            )
-
-        dispatcher = _exec_dispatch
+        base_session_cfg = SessionConfig(
+            workspace_root=root,
+            state_dir=resolved_state,
+            gate_policy=gate_policy,
+            step_mode=step_mode,
+            provider=provider or "auto",
+            model=model,
+            base_url=base_url,
+            stage_driver=stage_driver,
+            worker_driver=worker_driver,
+            reviewer_driver=reviewer_driver,
+            scope_enforcement=scope_enforcement or "advisory",
+            provider_builder=build_session_provider,
+        )
+        dispatcher = executor.as_dispatcher(
+            base_config=base_session_cfg,
+            zeus_thread_id=active_thread_id,
+            wait=wait,
+        )
 
     service = ZeusService(
         store=store,
         provider=llm,
-        config=ZeusConfig(workspace_root=root),
+        config=ZeusConfig(
+            workspace_root=root,
+            default_scope_enforcement=scope_enforcement,
+            stage_driver=stage_driver,
+            worker_driver=worker_driver,
+            reviewer_driver=reviewer_driver,
+            max_dispatches_per_turn=max_dispatches,
+        ),
         run_dispatcher=dispatcher,
+        execution_tracker=executor,
     )
     try:
         turn, _ = service.send_message(
             text,
-            thread_id=thread_id,
+            thread_id=active_thread_id,
             constraints=list(constraint or []),
         )
     except (NotFoundError, ProviderError, ValueError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
+    finally:
+        executor.shutdown(wait=wait)
 
     if as_json:
         typer.echo(turn.model_dump_json(indent=2))
@@ -270,6 +309,25 @@ def cmd_reset(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     typer.echo(f"Reset Zeus thread {resolved_id} (cleared {deleted} messages).")
+
+
+@zeus_app.command("cancel")
+def cmd_cancel(
+    run_id: Annotated[str, typer.Argument(help="Dispatched run ID to cancel.")],
+    reason: Annotated[
+        str, typer.Option("--reason", help="Cancellation reason recorded in SQLite.")
+    ] = "cancelled via olympus zeus cancel",
+    workspace: WorkspaceOpt = None,
+    state_dir: StateDirOpt = None,
+) -> None:
+    """Cancel an active background run dispatched by Zeus."""
+    _, resolved_state, store = _open_store(workspace, state_dir)
+    manager = RunExecutionManager(mode="subprocess", state_dir=resolved_state)
+    cancelled = manager.cancel(run_id, reason=reason, store=store)
+    if not cancelled:
+        typer.echo(f"Error: run '{run_id}' is not active or not found.", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(f"Cancelled run {run_id}: {reason}")
 
 
 __all__ = ["zeus_app"]

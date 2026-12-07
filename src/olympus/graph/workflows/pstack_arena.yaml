@@ -7,6 +7,10 @@ description: >-
   and real-surface verification (Argus).
 family: pstack
 autonomy: autonomous_hard_stops
+cost_tier: very_high
+routing_cue: >-
+  Multi-worktree competitive bake-off or cross-candidate grafting; dispatch ONLY when user
+  explicitly asks for competing approaches or architectural bake-offs.
 applicable_scenarios:
   - contested architectural design or high-leverage refactor with multiple viable shapes
   - cross-model or multi-strategy competition where upfront speculation underperforms

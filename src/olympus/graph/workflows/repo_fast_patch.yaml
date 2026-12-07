@@ -5,6 +5,10 @@ description: >-
   Human gates are auto-satisfied so CI and scripts can run headless.
 family: minimal
 autonomy: autonomous_hard_stops
+cost_tier: low
+routing_cue: >-
+  Clear, localized 1-2 file fix (typo, config default, simple input guard) with obvious scope;
+  enforces strict write_scope when scoped.
 applicable_scenarios:
   - known-cause trivial patches in 1-2 files with an already-identified fix location
   - low-overhead typo, config, or localized single-wave edits without reproduction or interrogation loops

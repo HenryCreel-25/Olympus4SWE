@@ -7,6 +7,9 @@ description: >-
   workspace promotion (Argus).
 family: pstack
 autonomy: autonomous_hard_stops
+cost_tier: medium
+routing_cue: >-
+  Unknown-root-cause bug, failing test, or cross-file regression repair in an existing repository.
 applicable_scenarios:
   - unknown-cause bugs and production regressions requiring root-cause repair and regression testing
   - non-obvious defects needing isolated worktree repair and cold-start run-proven verification

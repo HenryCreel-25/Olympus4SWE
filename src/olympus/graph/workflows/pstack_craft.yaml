@@ -6,6 +6,9 @@ description: >-
   first-class real-surface verification (Argus).
 family: pstack
 autonomy: autonomous_hard_stops
+cost_tier: high
+routing_cue: >-
+  Brownfield multi-file feature, cross-boundary refactor, or module evolution in an existing repo.
 applicable_scenarios:
   - brownfield multi-file feature with clear intent
   - cross-boundary refactor and caller migration

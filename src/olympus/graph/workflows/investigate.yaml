@@ -5,6 +5,9 @@ description: >-
   verified file:line facts.
 family: pstack
 autonomy: read_only
+cost_tier: low
+routing_cue: >-
+  Read-only root-cause forensics, mechanism tracing, or codebase Q&A with zero file edits.
 applicable_scenarios:
   - read-only root-cause forensics and "why does this happen?" codebase investigations
   - runtime failure trace analysis and file:line mechanism diagnosis with zero workspace mutation

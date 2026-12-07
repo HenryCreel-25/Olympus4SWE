@@ -318,6 +318,33 @@ def _summarize_diff(changed_paths: Sequence[str], diff_text: str) -> str:
     return f"{len(changed_paths)} file(s) changed ({preview}{suffix}); +{added}/-{removed} lines."
 
 
+def _arena_scope_within_bounds(candidate: str, allowed_scope: Sequence[str]) -> bool:
+    clean_cand = candidate.replace("\\", "/").strip()
+    while clean_cand.startswith("./"):
+        clean_cand = clean_cand[2:]
+    clean_cand = clean_cand.rstrip("/")
+    if not clean_cand or ".." in Path(clean_cand).parts:
+        return False
+    for raw_allowed in allowed_scope:
+        clean_allowed = str(raw_allowed).replace("\\", "/").strip()
+        while clean_allowed.startswith("./"):
+            clean_allowed = clean_allowed[2:]
+        clean_allowed = clean_allowed.rstrip("/")
+        if not clean_allowed:
+            continue
+        if clean_cand == clean_allowed or clean_cand.startswith(f"{clean_allowed}/"):
+            return True
+        if clean_allowed.endswith("/**"):
+            prefix = clean_allowed[:-3].rstrip("/")
+            if not prefix or clean_cand == prefix or clean_cand.startswith(f"{prefix}/"):
+                return True
+        if clean_allowed.endswith("/*"):
+            prefix = clean_allowed[:-2].rstrip("/")
+            if not prefix or clean_cand.startswith(f"{prefix}/"):
+                return True
+    return False
+
+
 def _normalize_write_scope(paths: Sequence[str], workspace_root: Path) -> list[str]:
     """Convert any workspace-prefixed absolute paths in write_scope to repo-relative POSIX paths."""
     ws = workspace_root.resolve()
@@ -1652,9 +1679,20 @@ class ArenaStage:
             return candidate.model_copy(update=updates) if updates else candidate
 
         def _validate_rubric(candidate: ArenaRubric) -> list[str]:
-            if self._run_command is not _run_sandbox_command:
-                return []
             issues: list[str] = []
+            if strict_scope and scope_paths and state.get("scope_enforcement") == "strict":
+                escaped = [
+                    p
+                    for p in candidate.write_scope
+                    if not _arena_scope_within_bounds(p, scope_paths)
+                ]
+                if escaped:
+                    issues.append(
+                        f"write_scope {escaped} escapes strict authorized scope_paths "
+                        f"{list(scope_paths)}"
+                    )
+            if self._run_command is not _run_sandbox_command:
+                return issues
             for raw_cmd in candidate.verification_plan:
                 cmd_issue = _validate_substantive_command(raw_cmd)
                 if cmd_issue is not None:
@@ -2822,6 +2860,18 @@ class ArenaStage:
             max_steps=effective_max_steps,
             strict_scope=strict_scope,
         )
+        if strict_scope and scope_paths and state.get("scope_enforcement") == "strict":
+            escaped_rubric = [
+                p for p in rubric.write_scope if not _arena_scope_within_bounds(p, scope_paths)
+            ]
+            if escaped_rubric:
+                raise CraftPause(
+                    node_name,
+                    f"ArenaRubric write_scope {escaped_rubric} escapes strict authorized "
+                    f"scope_paths {list(scope_paths)}",
+                    route="blocked",
+                    pause_kind="blocked",
+                )
         effective_verification_commands: tuple[str, ...] = (
             () if rubric_verification_degraded else tuple(rubric.verification_plan)
         )

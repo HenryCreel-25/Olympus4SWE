@@ -6,6 +6,10 @@ description: >-
   the end of the task DAG.
 family: sdlc
 autonomy: gated
+cost_tier: high
+routing_cue: >-
+  Blueprint Tier 1 (writes code): 0-to-1 greenfield build or heavy end-to-end TDD through
+  execution; Stage 1 Align handles vague product domain scope.
 applicable_scenarios:
   - greenfield 0-to-1 product development requiring upfront GoalSpec and DesignSpec alignment
   - ambiguous multi-module systems needing explicit human spec, design, and plan approval gates

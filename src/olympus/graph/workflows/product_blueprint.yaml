@@ -6,6 +6,10 @@ description: >-
   the plan is approved.
 family: sdlc
 autonomy: gated
+cost_tier: medium
+routing_cue: >-
+  Blueprint Tier 2 (read-only, 1x baseline): standard Spec/Design/TaskPlan with zero code edits
+  when one straightforward architecture direction suffices.
 applicable_scenarios:
   - architecture RFCs, technical blueprints, and multi-phase delivery roadmaps
   - spec-and-plan-only alignment stopping after approved TaskPlan with zero code writes

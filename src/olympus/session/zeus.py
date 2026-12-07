@@ -13,16 +13,20 @@ Zeus mirrors the T3 Chief-of-Staff workflow natively inside Olympus4SWE:
 from __future__ import annotations
 
 import json
+import re
+import shlex
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import Field, ValidationError
 
 from olympus.core.contracts import (
+    BudgetLedger,
     HillclimbConfig,
     RunMode,
+    RunStatus,
     StrictModel,
     TaskStatus,
     ZeusDispatchedRun,
@@ -36,6 +40,7 @@ from olympus.graph.loader import (
     WorkflowDefinition,
     list_builtin_workflows,
     load_workflow,
+    scope_entry_within_bounds,
 )
 from olympus.providers.base import LLMProvider, ToolSpec
 from olympus.providers.types import ChatMessage
@@ -43,6 +48,18 @@ from olympus.tools.aci import WorkspaceToolkit
 
 WorkspaceModeName = Literal["brownfield", "greenfield", "spec_only"]
 TaskTypeName = Literal["feature", "fix", "refactor", "blueprint"]
+ScopeEnforcement = Literal["advisory", "strict"]
+
+
+@runtime_checkable
+class RunExecutionTracker(Protocol):
+    """Read-only live execution probe injected by ``RunExecutionManager``."""
+
+    def is_running(self, run_id: str) -> bool: ...
+
+    def active_run_ids(self) -> list[str]: ...
+
+    def get_state(self, run_id: str) -> Mapping[str, Any] | None: ...
 
 _READ_ONLY_WORKSPACE_TOOLS: frozenset[str] = frozenset(
     {"read_file", "glob_files", "grep_files"}
@@ -70,41 +87,62 @@ _WORKSPACE_NODE_TYPES: frozenset[str] = _MUTATING_NODE_TYPES | frozenset(
     }
 )
 
+_STRICT_SCOPE_WORKFLOWS: frozenset[str] = frozenset({"repo_fast_patch", "pstack_hillclimb"})
+_SHELL_METACHAR_RE = re.compile(r"[;&|`$><\r\n]")
+_FORBIDDEN_HILLCLIMB_BINARIES: frozenset[str] = frozenset(
+    {"rm", "sudo", "curl", "wget", "chmod", "chown", "dd", "mkfs", "kill", "pkill", "shutdown"}
+)
+
 _ZEUS_SYSTEM_PROMPT = """You are Zeus, the Chief of Staff (master intake and routing agent) for
 Olympus4SWE.
 
 ## Hard Rules
 1. You are STRICTLY READ-ONLY. Never attempt to edit files or run shell commands. Your job is to
-   inspect context quickly, scope the task clearly, choose the right workflow, and dispatch or
-   clarify.
+   inspect context quickly, scope the task clearly, choose the right workflow from the live
+   catalog, and dispatch or clarify.
 2. When a workspace is bound and the user asks about existing code, bugs, refactors, or
    performance, do 1-3 targeted read-only lookups (`glob_files` / `grep_files` / `read_file`) first
    so your `dispatch_run` brief names real `scope_paths`, root-cause clues, and concrete acceptance
    criteria.
-3. Never guess or fabricate workflow names or required configs. Always follow the workflow manifest
-   catalog.
+3. Never guess or fabricate workflow names, file paths, or required configs. Always follow the live
+   workflow manifest catalog provided below.
 4. Distinguish route/prerequisite ambiguity from product/domain ambiguity:
-   - If the user's product vision is vague or 0-to-1 greenfield (e.g., "build a multi-tenant
-     billing platform" or "build a perfect SWE system"), the route IS clear: dispatch
-     `full_sdlc_tdd` (or `product_blueprint` if they only want a spec/plan without code writes) so
-     downstream Stage 1 Align handles domain clarification. Do NOT stall asking product questions.
-   - If the user's intent crosses the read-only vs. code-mutation boundary ambiguously (e.g.,
-     "login returns 500, take a look" without saying whether to only diagnose or also fix), ask ONE
-     concise clarifying question instead of mutating code prematurely.
-   - If `pstack_hillclimb` fits (measurable scalar performance optimization) but the user has not
-     provided a frozen benchmark script / metric command / regex (`hillclimb_config`), do NOT
-     invent them. Ask the user for the benchmark details or offer to dispatch `pstack_craft`.
-   - Only dispatch `pstack_arena` (multi-worktree competitive race, high token cost) when the user
-     asks for competing approaches, architectural bake-offs, or grafting the best ideas across
-     implementations; otherwise prefer `pstack_craft` or ask first.
-5. Two dispatch modes:
-   - Autonomous delivery (`investigate`, `repo_fast_patch`, `pstack_bugfix`, `pstack_craft`,
-     `pstack_hillclimb`, `pstack_arena`): pack exact `scope_paths`, root-cause clues, and
-     verification criteria into `raw_input`, call `dispatch_run`, and summarize the dispatched run.
-   - Collaborative handoff (`full_sdlc_tdd`, `product_blueprint`): pack your read-only findings
-     into `raw_input`, call `dispatch_run`, and hand the run card back to the user to align
-     directly with the gated workflow.
-6. Reply concisely in the user's language (Chinese if the user writes Chinese, English if the user
+   - **Three-tier blueprint routing** (check code-mutation intent AND tradeoff complexity):
+     - Tier 1 (`full_sdlc_tdd`): User wants code implemented for a vague/0-to-1 greenfield product
+       or heavy end-to-end TDD system. The route IS clear: dispatch `full_sdlc_tdd` immediately so
+       downstream Stage 1 Align handles domain clarification. Do NOT stall asking product questions.
+     - Tier 2 (`product_blueprint`, read-only, 1x baseline): User wants Spec/Design/TaskPlan ONLY
+       (no code edits) for standard requirements where one clear architectural route suffices.
+     - Tier 3 (`deliberative_blueprint`, read-only, ~3.8x cost): Dispatch ONLY when the user wants
+       a read-only blueprint/RFC (no code edits) AND the problem involves high-uncertainty
+       multi-perspective requirements OR contested mutually exclusive architecture routes with real
+       structural tradeoffs (or explicitly requests multi-perspective debate/RFC tradeoffs).
+       NEVER dispatch `deliberative_blueprint` for small single-file fixes, config updates, or
+       obvious localized edits (route those to `repo_fast_patch` or `pstack_bugfix`).
+   - **Read-only vs. mutation boundary**: If the user's intent crosses the read-only vs.
+     code-mutation boundary ambiguously (e.g., "login returns 500, take a look" without saying
+     whether to only diagnose or also fix), ask ONE concise clarifying question instead of mutating
+     code prematurely.
+   - **Scalar optimization (`pstack_hillclimb`)**: When a workspace is bound and the user asks for
+     measurable scalar optimization (latency, throughput, memory, score), inspect the repository
+     first to see whether a frozen benchmark/eval script already exists. If a real benchmark script
+     exists in-repo, extract exact verified `frozen_harness_paths`, `metric_command`,
+     `metric_regex`, `direction`, and disjoint `write_scope` into `hillclimb_config` (never
+     fabricate paths or shell chains). If no frozen benchmark script exists and the user did not
+     supply one, ask for the benchmark details or offer `pstack_craft`.
+   - **Competitive race (`pstack_arena`)**: Multi-worktree competitive race has very high cost.
+     Dispatch ONLY when the user explicitly asks for competing approaches, architectural bake-offs,
+     or grafting ideas across implementations; otherwise prefer `pstack_craft` or ask first.
+5. Dispatch modes come dynamically from each workflow's manifest (`mode=autonomous` vs
+   `mode=collaborative`):
+   - For `mode=autonomous` workflows: pack exact `scope_paths`, root-cause clues, and verification
+     criteria into `raw_input`, call `dispatch_run`, and summarize the dispatched run.
+   - For `mode=collaborative` (`autonomy=gated`) workflows: pack your read-only findings into
+     `raw_input`, call `dispatch_run`, and hand the run card back to the user to align directly
+     with the gated workflow's checkpoints.
+6. Use `get_run_receipt` (supports single `run_id`, batch `run_ids`, or `thread_only=true`) and
+   `list_runs` when the user asks about active or completed runs.
+7. Reply concisely in the user's language (Chinese if the user writes Chinese, English if the user
    writes English). When you dispatch a run, clearly state the chosen workflow, scoped files,
    acceptance expectations, and returned run ID.
 """
@@ -117,6 +155,7 @@ class ZeusDispatchRequest(StrictModel):
     title: str = Field(min_length=1)
     raw_input: str = Field(min_length=1)
     scope_paths: list[str] = Field(default_factory=list)
+    scope_enforcement: ScopeEnforcement = "advisory"
     constraints: list[str] = Field(default_factory=list)
     workspace_mode: WorkspaceModeName = "brownfield"
     task_type: TaskTypeName = "feature"
@@ -139,10 +178,17 @@ class ZeusConfig:
     workspace_id: str | None = None
     max_steps: int = 8
     history_limit: int = 20
+    history_recent_messages: int = 6
     history_char_budget: int = 24_000
     custom_workflows: tuple[Path, ...] = ()
     default_workspace_mode: WorkspaceModeName = "brownfield"
     default_base_ref: str | None = None
+    default_scope_paths: tuple[str, ...] = ()
+    default_scope_enforcement: ScopeEnforcement | None = None
+    stage_driver: str | None = None
+    worker_driver: str | None = None
+    reviewer_driver: str | None = None
+    role_drivers: dict[str, str] = field(default_factory=dict)
     temperature: float = 0.0
     max_dispatches_per_turn: int | None = None
     require_explicit_hillclimb_config: bool = False
@@ -195,6 +241,26 @@ def _workflow_dispatch_mode(definition: WorkflowDefinition) -> ZeusDispatchMode:
     return "collaborative" if definition.autonomy == "gated" else "autonomous"
 
 
+def _workflow_cost_tier(definition: WorkflowDefinition) -> str:
+    if definition.cost_tier is not None:
+        return definition.cost_tier
+    if definition.autonomy == "read_only" or definition.family == "minimal":
+        return "low"
+    if definition.name in ("deliberative_blueprint", "pstack_arena"):
+        return "very_high"
+    if definition.stop_after in ("execute", "verify"):
+        return "high"
+    return "medium"
+
+
+def _default_scope_enforcement(definition: WorkflowDefinition) -> ScopeEnforcement:
+    if definition.name in _STRICT_SCOPE_WORKFLOWS or _workflow_requires_hillclimb_config(
+        definition
+    ):
+        return "strict"
+    return "advisory"
+
+
 def load_workflow_catalog(
     custom_workflows: Sequence[Path] = (),
 ) -> dict[str, WorkflowDefinition]:
@@ -221,9 +287,12 @@ def summarize_workflow_catalog(
                 "name": definition.name,
                 "family": definition.family,
                 "autonomy": definition.autonomy,
+                "cost_tier": _workflow_cost_tier(definition),
+                "routing_cue": definition.routing_cue,
                 "stop_after": definition.stop_after,
                 "topology": definition.topology,
                 "dispatch_mode": _workflow_dispatch_mode(definition),
+                "default_scope_enforcement": _default_scope_enforcement(definition),
                 "mutates_workspace": _workflow_mutates_workspace(definition),
                 "requires_workspace": _workflow_requires_workspace(definition),
                 "requires_hillclimb_config": _workflow_requires_hillclimb_config(definition),
@@ -340,6 +409,31 @@ def _validate_hillclimb_workspace_paths(
     return None
 
 
+def _validate_hillclimb_command_safety(metric_command: str) -> str | None:
+    """Reject shell chaining, redirection, and destructive/network binaries in LLM-proposed cmds."""
+    cmd = metric_command.strip()
+    if not cmd:
+        return "hillclimb_config.metric_command must be non-empty."
+    if _SHELL_METACHAR_RE.search(cmd):
+        return (
+            "hillclimb_config.metric_command must be a single direct benchmark command without "
+            "shell chaining, pipes, redirection, or command substitution."
+        )
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError as exc:
+        return f"hillclimb_config.metric_command has invalid shell quoting: {exc}"
+    if not tokens:
+        return "hillclimb_config.metric_command must be non-empty."
+    binary = Path(tokens[0]).name.lower()
+    if binary in _FORBIDDEN_HILLCLIMB_BINARIES:
+        return (
+            f"hillclimb_config.metric_command binary '{binary}' is not permitted in "
+            "model-proposed benchmark commands."
+        )
+    return None
+
+
 def _default_task_type(definition: WorkflowDefinition) -> TaskTypeName:
     if definition.stop_after in ("goal", "design", "plan"):
         return "blueprint"
@@ -382,16 +476,65 @@ def _extract_receipt_evidence(snap: Mapping[str, Any], events: Sequence[Any]) ->
 
     latest_verification: dict[str, Any] | None = None
     latest_completion: dict[str, Any] | None = None
+    latest_pause: dict[str, Any] | None = None
+    pending_gates: list[str] = []
+    zeus_thread_id: str | None = None
+    token_usage: dict[str, int] = {
+        "llm_calls": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "total_tokens": 0,
+    }
+    has_token_usage = False
+
+    ledger = snap.get("budget_ledger")
+    if isinstance(ledger, BudgetLedger) and (
+        ledger.total_tokens > 0 or ledger.llm_calls_used > 0
+    ):
+        token_usage = {
+            "llm_calls": ledger.llm_calls_used,
+            "input_tokens": ledger.input_tokens,
+            "output_tokens": ledger.output_tokens,
+            "reasoning_tokens": ledger.reasoning_tokens,
+            "cache_read_tokens": ledger.cache_read_tokens,
+            "cache_write_tokens": ledger.cache_write_tokens,
+            "total_tokens": ledger.total_tokens,
+        }
+        has_token_usage = True
+
     for ev in events:
         payload = ev.payload if isinstance(ev.payload, Mapping) else {}
+        raw_meta = payload.get("metadata")
+        meta: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
+        if zeus_thread_id is None:
+            raw_tid = payload.get("zeus_thread_id") or meta.get("zeus_thread_id")
+            if isinstance(raw_tid, str) and raw_tid.strip():
+                zeus_thread_id = raw_tid.strip()
         for key in (
-            "changed_paths",
+            "promoted_files",
             "applied_paths",
+            "changed_paths",
             "changed_files",
             "modified_files",
-            "promoted_files",
         ):
             _add_files(payload.get(key))
+        if not has_token_usage:
+            raw_usage = payload.get("token_usage") or payload.get("usage")
+            if isinstance(raw_usage, Mapping):
+                in_tok = raw_usage.get("input_tokens")
+                out_tok = raw_usage.get("output_tokens")
+                tot_tok = raw_usage.get("total_tokens")
+                if isinstance(in_tok, int) and isinstance(out_tok, int):
+                    token_usage["llm_calls"] += 1
+                    token_usage["input_tokens"] += in_tok
+                    token_usage["output_tokens"] += out_tok
+                    token_usage["total_tokens"] += (
+                        tot_tok if isinstance(tot_tok, int) else (in_tok + out_tok)
+                    )
+                    has_token_usage = True
         summary = {
             k: payload[k]
             for k in (
@@ -429,9 +572,31 @@ def _extract_receipt_evidence(snap: Mapping[str, Any], events: Sequence[Any]) ->
                 "seq": ev.event_seq,
                 "summary": summary,
             }
+        elif ev.event_type in ("session.paused", "session.awaiting_human", "graph.paused"):
+            gate_name = payload.get("gate") or payload.get("pause_gate")
+            latest_pause = {
+                "event_type": ev.event_type,
+                "node": payload.get("node") or payload.get("paused_node"),
+                "pause_kind": payload.get("pause_kind"),
+                "gate": gate_name,
+                "reason": str(payload.get("reason") or "")[:240],
+            }
+            if isinstance(gate_name, str) and gate_name and gate_name not in pending_gates:
+                pending_gates.append(gate_name)
+
+    run_status = snap.get("status")
+    if run_status != RunStatus.AWAITING_HUMAN:
+        pending_gates = []
+    elif latest_pause is not None:
+        latest_gate = latest_pause.get("gate")
+        pending_gates = [latest_gate] if isinstance(latest_gate, str) and latest_gate else []
 
     return {
         "changed_files": changed_files[:50],
+        "zeus_thread_id": zeus_thread_id,
+        "latest_pause": latest_pause,
+        "pending_gates": pending_gates,
+        "token_usage": token_usage if has_token_usage else None,
         "verification_summary": {
             "total_tasks": total_tasks,
             "accepted_tasks": accepted_tasks,
@@ -456,12 +621,16 @@ class ZeusToolkit:
         workspace_id: str | None = None,
         default_workspace_mode: WorkspaceModeName = "brownfield",
         default_base_ref: str | None = None,
+        default_scope_paths: Sequence[str] = (),
+        default_scope_enforcement: ScopeEnforcement | None = None,
         inherited_constraints: Sequence[str] = (),
         default_hillclimb_config: Mapping[str, Any] | None = None,
         max_dispatches_per_turn: int | None = None,
         require_explicit_hillclimb_config: bool = False,
         freshness_check: Callable[[], None] | None = None,
         turn_fence: tuple[str, int, int] | None = None,
+        thread_id: str | None = None,
+        execution_tracker: RunExecutionTracker | None = None,
     ) -> None:
         self.store = store
         self.catalog = dict(catalog)
@@ -470,6 +639,12 @@ class ZeusToolkit:
         self.workspace_id = workspace_id
         self.default_workspace_mode = default_workspace_mode
         self.default_base_ref = default_base_ref
+        norm_default_scope, _ = _normalize_scope_paths(
+            list(default_scope_paths) if default_scope_paths else None,
+            workspace_root=self.workspace_root,
+        )
+        self.default_scope_paths = norm_default_scope
+        self.default_scope_enforcement = default_scope_enforcement
         self.inherited_constraints = [
             str(item).strip() for item in inherited_constraints if str(item).strip()
         ]
@@ -480,6 +655,8 @@ class ZeusToolkit:
         self.require_explicit_hillclimb_config = require_explicit_hillclimb_config
         self._freshness_check = freshness_check
         self._turn_fence = turn_fence
+        self.thread_id = thread_id
+        self._execution_tracker = execution_tracker
         self._workspace_toolkit: WorkspaceToolkit | None = None
         if self.workspace_root is not None and self.workspace_root.exists():
             self._workspace_toolkit = WorkspaceToolkit(
@@ -539,6 +716,15 @@ class ZeusToolkit:
                                 "Optional repo-relative files or directories identified."
                             ),
                         },
+                        "scope_enforcement": {
+                            "type": "string",
+                            "enum": ["advisory", "strict"],
+                            "description": (
+                                "Optional scope boundary mode: 'strict' locks DiffGate/plan "
+                                "write_scope to scope_paths; bounded workflows and caller locks "
+                                "always enforce 'strict'."
+                            ),
+                        },
                         "constraints": {
                             "type": "array",
                             "items": {"type": "string"},
@@ -574,7 +760,10 @@ class ZeusToolkit:
             ),
             "list_runs": ToolSpec(
                 name="list_runs",
-                description="List recent workflow runs in the current workspace (newest first).",
+                description=(
+                    "List recent workflow runs in the current workspace (newest first). "
+                    "Pass thread_only=true to filter to runs dispatched by the current Zeus thread."
+                ),
                 parameters={
                     "type": "object",
                     "properties": {
@@ -584,6 +773,10 @@ class ZeusToolkit:
                             "maximum": 50,
                             "description": "Maximum number of runs to return (default 10).",
                         },
+                        "thread_only": {
+                            "type": "boolean",
+                            "description": "When true, return only runs dispatched by this thread.",
+                        },
                     },
                     "additionalProperties": False,
                 },
@@ -591,15 +784,35 @@ class ZeusToolkit:
             "get_run_receipt": ToolSpec(
                 name="get_run_receipt",
                 description=(
-                    "Read a compact status and acceptance receipt summary for one run_id "
-                    "(status, workflow, blockers, changed files, verification evidence)."
+                    "Read a compact status and acceptance receipt summary for one run_id, "
+                    "a batch of run_ids, or all runs in the current Zeus thread "
+                    "(thread_only=true)."
                 ),
                 parameters={
                     "type": "object",
                     "properties": {
-                        "run_id": {"type": "string", "description": "Target run ID."},
+                        "run_id": {"type": "string", "description": "Single target run ID."},
+                        "run_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Batch of up to 20 run IDs to aggregate.",
+                        },
+                        "thread_only": {
+                            "type": "boolean",
+                            "description": (
+                                "When true, aggregate receipts for runs dispatched by this thread."
+                            ),
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 200,
+                            "description": (
+                                "Optional max receipts returned in batch/thread mode (newest "
+                                "first; summary still reports total_matching)."
+                            ),
+                        },
                     },
-                    "required": ["run_id"],
                     "additionalProperties": False,
                 },
             ),
@@ -728,7 +941,72 @@ class ZeusToolkit:
             }
         )
 
+    @staticmethod
+    def _check_json_schema_value(
+        key: str, value: Any, prop_schema: Mapping[str, Any]
+    ) -> str | None:
+        expected_type = prop_schema.get("type")
+        if expected_type == "string":
+            if not isinstance(value, str):
+                return f"argument '{key}' must be a string."
+        elif expected_type == "integer":
+            if not isinstance(value, int) or isinstance(value, bool):
+                return f"argument '{key}' must be an integer."
+            minimum = prop_schema.get("minimum")
+            maximum = prop_schema.get("maximum")
+            if isinstance(minimum, int) and value < minimum:
+                return f"argument '{key}' must be >= {minimum}."
+            if isinstance(maximum, int) and value > maximum:
+                return f"argument '{key}' must be <= {maximum}."
+        elif expected_type == "boolean":
+            if not isinstance(value, bool):
+                return f"argument '{key}' must be a boolean."
+        elif expected_type == "object":
+            if not isinstance(value, Mapping):
+                return f"argument '{key}' must be a JSON object."
+        elif expected_type == "array":
+            if not isinstance(value, list):
+                return f"argument '{key}' must be a list."
+            item_schema = prop_schema.get("items")
+            if isinstance(item_schema, Mapping) and item_schema.get("type") == "string":
+                for idx, item in enumerate(value):
+                    if not isinstance(item, str):
+                        return f"argument '{key}[{idx}]' must be a string."
+        allowed_enum = prop_schema.get("enum")
+        if isinstance(allowed_enum, list) and value not in allowed_enum:
+            return f"argument '{key}' must be one of {allowed_enum}."
+        return None
+
+    def _validate_control_arguments(
+        self, tool_name: str, arguments: Mapping[str, Any]
+    ) -> str | None:
+        spec = self._control_specs.get(tool_name)
+        if spec is None:
+            return f"unknown tool '{tool_name}'."
+        if not isinstance(arguments, Mapping):
+            return f"{tool_name} arguments must be a JSON object."
+        props = spec.parameters.get("properties", {})
+        allowed = set(props.keys())
+        unexpected = sorted(str(key) for key in arguments if str(key) not in allowed)
+        if unexpected:
+            return (
+                f"{tool_name} received unsupported argument(s): {', '.join(unexpected)}. "
+                f"Allowed keys: {', '.join(sorted(allowed)) or '(none)'}."
+            )
+        for key, value in arguments.items():
+            prop_schema = props.get(key)
+            if isinstance(prop_schema, Mapping):
+                type_err = self._check_json_schema_value(str(key), value, prop_schema)
+                if type_err is not None:
+                    return f"{tool_name} invalid argument: {type_err}"
+        return None
+
     def _exec_list_workflows(self, arguments: Mapping[str, Any]) -> str:
+        arg_err = self._validate_control_arguments("list_workflows", arguments)
+        if arg_err is not None:
+            err = f"Error: {arg_err}"
+            self._record_trace("list_workflows", arguments, ok=False, summary=err)
+            return err
         payload = {"workflows": summarize_workflow_catalog(self.catalog)}
         text = json.dumps(payload, ensure_ascii=False, indent=2)
         self._record_trace(
@@ -740,6 +1018,11 @@ class ZeusToolkit:
         return text
 
     def _exec_dispatch_run(self, arguments: Mapping[str, Any]) -> str:
+        arg_err = self._validate_control_arguments("dispatch_run", arguments)
+        if arg_err is not None:
+            err = f"Error: {arg_err}"
+            self._record_trace("dispatch_run", arguments, ok=False, summary=err)
+            return err
         if (
             self.max_dispatches_per_turn is not None
             and len(self.dispatched_runs) >= self.max_dispatches_per_turn
@@ -808,6 +1091,41 @@ class ZeusToolkit:
             err = f"Error: {scope_err}"
             self._record_trace("dispatch_run", arguments, ok=False, summary=err)
             return err
+
+        workflow_default_enforcement = _default_scope_enforcement(definition)
+        raw_enforcement = arguments.get("scope_enforcement")
+        if raw_enforcement is not None and raw_enforcement not in ("advisory", "strict"):
+            err = "Error: scope_enforcement must be 'advisory' or 'strict'."
+            self._record_trace("dispatch_run", arguments, ok=False, summary=err)
+            return err
+        if self.default_scope_enforcement == "strict" or workflow_default_enforcement == "strict":
+            scope_enforcement: ScopeEnforcement = "strict"
+        elif raw_enforcement in ("advisory", "strict"):
+            scope_enforcement = raw_enforcement
+        else:
+            scope_enforcement = self.default_scope_enforcement or workflow_default_enforcement
+
+        caller_locked_scope = (
+            list(self.default_scope_paths)
+            if self.default_scope_enforcement == "strict" and self.default_scope_paths
+            else []
+        )
+        if caller_locked_scope:
+            if not scope_paths:
+                scope_paths = list(caller_locked_scope)
+            else:
+                escaped = [
+                    p
+                    for p in scope_paths
+                    if not scope_entry_within_bounds(p, caller_locked_scope)
+                ]
+                if escaped:
+                    err = (
+                        f"Error: scope_paths {escaped} escapes caller-locked strict scope "
+                        f"{caller_locked_scope}."
+                    )
+                    self._record_trace("dispatch_run", arguments, ok=False, summary=err)
+                    return err
 
         raw_constraints = arguments.get("constraints")
         merged_constraints: list[str] = list(self.inherited_constraints)
@@ -880,6 +1198,11 @@ class ZeusToolkit:
                     err = f"Error: {path_err}"
                     self._record_trace("dispatch_run", arguments, ok=False, summary=err)
                     return err
+                cmd_err = _validate_hillclimb_command_safety(validated.metric_command)
+                if cmd_err is not None:
+                    err = f"Error: {cmd_err}"
+                    self._record_trace("dispatch_run", arguments, ok=False, summary=err)
+                    return err
             validated_hc = validated.model_dump(mode="json")
         elif self.default_hillclimb_config is not None:
             validated_hc = HillclimbConfig.model_validate(
@@ -889,11 +1212,32 @@ class ZeusToolkit:
             raw_hc = arguments.get("hillclimb_config")
             if isinstance(raw_hc, Mapping) and raw_hc:
                 try:
-                    validated_hc = HillclimbConfig.model_validate(dict(raw_hc)).model_dump(
-                        mode="json"
-                    )
+                    parsed_hc = HillclimbConfig.model_validate(dict(raw_hc))
                 except ValidationError as exc:
                     err = f"Error: invalid hillclimb_config: {exc}"
+                    self._record_trace("dispatch_run", arguments, ok=False, summary=err)
+                    return err
+                cmd_err = _validate_hillclimb_command_safety(parsed_hc.metric_command)
+                if cmd_err is not None:
+                    err = f"Error: {cmd_err}"
+                    self._record_trace("dispatch_run", arguments, ok=False, summary=err)
+                    return err
+                validated_hc = parsed_hc.model_dump(mode="json")
+
+        if validated_hc is not None:
+            hc_scope = list(validated_hc.get("write_scope") or [])
+            strict_bound = caller_locked_scope or (
+                scope_paths if scope_enforcement == "strict" and scope_paths else []
+            )
+            if strict_bound and self.default_hillclimb_config is None:
+                escaped_hc = [
+                    p for p in hc_scope if not scope_entry_within_bounds(p, strict_bound)
+                ]
+                if escaped_hc:
+                    err = (
+                        f"Error: hillclimb_config.write_scope {escaped_hc} escapes strict "
+                        f"authorized scope_paths {strict_bound}."
+                    )
                     self._record_trace("dispatch_run", arguments, ok=False, summary=err)
                     return err
 
@@ -902,6 +1246,7 @@ class ZeusToolkit:
             title=title,
             raw_input=raw_input,
             scope_paths=scope_paths,
+            scope_enforcement=scope_enforcement,
             constraints=merged_constraints,
             workspace_mode=workspace_mode,
             task_type=task_type,
@@ -937,50 +1282,28 @@ class ZeusToolkit:
         )
         return json.dumps(payload, ensure_ascii=False, indent=2)
 
-    def _exec_list_runs(self, arguments: Mapping[str, Any]) -> str:
-        raw_limit = arguments.get("limit", 10)
-        limit = max(1, min(50, int(raw_limit))) if isinstance(raw_limit, int) else 10
-        runs = self.store.list_runs(
-            limit=limit,
-            workspace_id=self.workspace_id,
-            workspace_root=(self.workspace_root if self.workspace_id is None else None),
-            unbound_only=(self.workspace_id is None and self.workspace_root is None),
-        )
-        compact = [
-            {
-                "run_id": r["run_id"],
-                "title": r["title"],
-                "workflow_name": r["workflow_name"],
-                "status": r["status"],
-                "task_type": r.get("task_type"),
-                "updated_at": r.get("updated_at"),
-            }
-            for r in runs[:limit]
-        ]
-        self._record_trace(
-            "list_runs",
-            arguments,
-            ok=True,
-            summary=f"listed {len(compact)} runs",
-        )
-        return json.dumps({"runs": compact}, ensure_ascii=False, indent=2)
+    def _thread_dispatched_run_ids(self) -> list[str]:
+        run_ids: list[str] = []
+        seen: set[str] = set()
+        if self.thread_id is not None:
+            for msg in self.store.list_zeus_messages(self.thread_id):
+                for run in msg.dispatched_runs:
+                    if run.run_id and run.run_id not in seen:
+                        seen.add(run.run_id)
+                        run_ids.append(run.run_id)
+        for run in self.dispatched_runs:
+            if run.run_id and run.run_id not in seen:
+                seen.add(run.run_id)
+                run_ids.append(run.run_id)
+        return run_ids
 
-    def _exec_get_run_receipt(self, arguments: Mapping[str, Any]) -> str:
-        run_id = str(arguments.get("run_id") or "").strip()
-        if not run_id:
-            err = "Error: get_run_receipt requires a non-empty 'run_id'."
-            self._record_trace("get_run_receipt", arguments, ok=False, summary=err)
-            return err
+    def _build_single_receipt(self, run_id: str) -> tuple[dict[str, Any] | None, str | None]:
         try:
             snap = self.store.get_run(run_id)
         except NotFoundError:
-            err = f"Error: run '{run_id}' not found."
-            self._record_trace("get_run_receipt", arguments, ok=False, summary=err)
-            return err
+            return None, f"run '{run_id}' not found."
         if not self._run_in_scope(snap):
-            err = f"Error: run '{run_id}' is outside this Zeus thread's workspace."
-            self._record_trace("get_run_receipt", arguments, ok=False, summary=err)
-            return err
+            return None, f"run '{run_id}' is outside this Zeus thread's workspace."
 
         events = self.store.list_events(run_id)
         recent_events = [
@@ -995,6 +1318,11 @@ class ZeusToolkit:
         spec = snap.get("spec")
         blockers = spec.unresolved_blockers() if spec is not None else []
         evidence = _extract_receipt_evidence(snap, events)
+        live_state: Mapping[str, Any] | None = (
+            self._execution_tracker.get_state(run_id)
+            if self._execution_tracker is not None
+            else None
+        )
         receipt: dict[str, Any] = {
             "run_id": snap["run_id"],
             "title": snap["title"],
@@ -1004,18 +1332,183 @@ class ZeusToolkit:
             "task_type": snap.get("task_type"),
             "scope_paths": list(snap.get("scope_paths") or []),
             "unresolved_blockers": blockers[:10],
+            "pending_gates": evidence["pending_gates"],
+            "latest_pause": evidence["latest_pause"],
             "changed_files": evidence["changed_files"],
             "verification_summary": evidence["verification_summary"],
+            "token_usage": evidence["token_usage"],
             "event_count": len(events),
             "recent_events": recent_events,
+        }
+        if live_state is not None:
+            receipt["live_execution"] = dict(live_state)
+        return receipt, None
+
+    def _exec_list_runs(self, arguments: Mapping[str, Any]) -> str:
+        arg_err = self._validate_control_arguments("list_runs", arguments)
+        if arg_err is not None:
+            err = f"Error: {arg_err}"
+            self._record_trace("list_runs", arguments, ok=False, summary=err)
+            return err
+        raw_limit = arguments.get("limit", 10)
+        limit = (
+            max(1, min(50, int(raw_limit)))
+            if isinstance(raw_limit, int) and not isinstance(raw_limit, bool)
+            else 10
+        )
+        thread_only = bool(arguments.get("thread_only", False))
+        thread_run_ids = set(self._thread_dispatched_run_ids()) if thread_only else None
+        runs = self.store.list_runs(
+            limit=max(limit, 50) if thread_only else limit,
+            workspace_id=self.workspace_id,
+            workspace_root=(self.workspace_root if self.workspace_id is None else None),
+            unbound_only=(self.workspace_id is None and self.workspace_root is None),
+        )
+        compact: list[dict[str, Any]] = []
+        for r in runs:
+            if thread_run_ids is not None and r["run_id"] not in thread_run_ids:
+                continue
+            entry: dict[str, Any] = {
+                "run_id": r["run_id"],
+                "title": r["title"],
+                "workflow_name": r["workflow_name"],
+                "status": r["status"],
+                "task_type": r.get("task_type"),
+                "updated_at": r.get("updated_at"),
+            }
+            if self._execution_tracker is not None:
+                live = self._execution_tracker.get_state(r["run_id"])
+                if live is not None:
+                    entry["live_state"] = live.get("state")
+            compact.append(entry)
+            if len(compact) >= limit:
+                break
+        self._record_trace(
+            "list_runs",
+            arguments,
+            ok=True,
+            summary=f"listed {len(compact)} runs",
+        )
+        return json.dumps({"runs": compact}, ensure_ascii=False, indent=2)
+
+    def _exec_get_run_receipt(self, arguments: Mapping[str, Any]) -> str:
+        arg_err = self._validate_control_arguments("get_run_receipt", arguments)
+        if arg_err is not None:
+            err = f"Error: {arg_err}"
+            self._record_trace("get_run_receipt", arguments, ok=False, summary=err)
+            return err
+
+        raw_run_id = str(arguments.get("run_id") or "").strip()
+        raw_run_ids = arguments.get("run_ids")
+        thread_only = bool(arguments.get("thread_only", False))
+        raw_limit = arguments.get("limit")
+        receipt_limit = (
+            max(1, min(200, int(raw_limit)))
+            if isinstance(raw_limit, int) and not isinstance(raw_limit, bool)
+            else 50
+        )
+
+        # Backward-compatible single run lookup
+        if raw_run_id and raw_run_ids is None and not thread_only:
+            receipt, rec_err = self._build_single_receipt(raw_run_id)
+            if rec_err is not None or receipt is None:
+                err = f"Error: {rec_err}"
+                self._record_trace("get_run_receipt", arguments, ok=False, summary=err)
+                return err
+            self._record_trace(
+                "get_run_receipt",
+                arguments,
+                ok=True,
+                summary=f"read receipt for {raw_run_id} ({receipt['status']})",
+            )
+            return json.dumps(receipt, ensure_ascii=False, indent=2)
+
+        target_ids: list[str] = []
+        seen_ids: set[str] = set()
+        if raw_run_id:
+            seen_ids.add(raw_run_id)
+            target_ids.append(raw_run_id)
+        if raw_run_ids is not None:
+            if not isinstance(raw_run_ids, list):
+                err = "Error: run_ids must be a list of run ID strings."
+                self._record_trace("get_run_receipt", arguments, ok=False, summary=err)
+                return err
+            for item in raw_run_ids:
+                cleaned = str(item).strip()
+                if cleaned and cleaned not in seen_ids:
+                    seen_ids.add(cleaned)
+                    target_ids.append(cleaned)
+        if thread_only:
+            # Order newest-first so recent dispatches are never silently dropped behind old runs.
+            for tid_run in reversed(self._thread_dispatched_run_ids()):
+                if tid_run not in seen_ids:
+                    seen_ids.add(tid_run)
+                    target_ids.append(tid_run)
+
+        if not target_ids and not thread_only:
+            err = (
+                "Error: get_run_receipt requires 'run_id', 'run_ids', or 'thread_only=true'."
+            )
+            self._record_trace("get_run_receipt", arguments, ok=False, summary=err)
+            return err
+
+        receipts: list[dict[str, Any]] = []
+        errors: dict[str, str] = {}
+        by_status: dict[str, int] = {}
+        active_run_ids: list[str] = []
+        awaiting_human_run_ids: list[str] = []
+        completed_run_ids: list[str] = []
+        failed_run_ids: list[str] = []
+        total_matching = len(target_ids)
+        for rid in target_ids:
+            rec, rec_err = self._build_single_receipt(rid)
+            if rec_err is not None or rec is None:
+                errors[rid] = rec_err or "unknown error"
+                continue
+            status_val = str(rec["status"])
+            by_status[status_val] = by_status.get(status_val, 0) + 1
+            live_status = (
+                str(rec["live_execution"].get("state"))
+                if isinstance(rec.get("live_execution"), Mapping)
+                else None
+            )
+            if live_status in ("queued", "running") or status_val in ("running", "created"):
+                active_run_ids.append(rid)
+            elif status_val == "awaiting_human":
+                awaiting_human_run_ids.append(rid)
+            elif status_val == "completed":
+                completed_run_ids.append(rid)
+            elif status_val in ("failed", "cancelled", "halted"):
+                failed_run_ids.append(rid)
+            if len(receipts) < receipt_limit:
+                receipts.append(rec)
+
+        aggregate = {
+            "summary": {
+                "total": sum(by_status.values()),
+                "total_matching": total_matching,
+                "returned": len(receipts),
+                "limit": receipt_limit,
+                "truncated": len(receipts) < sum(by_status.values()),
+                "by_status": by_status,
+                "active_run_ids": active_run_ids,
+                "awaiting_human_run_ids": awaiting_human_run_ids,
+                "completed_run_ids": completed_run_ids,
+                "failed_run_ids": failed_run_ids,
+            },
+            "receipts": receipts,
+            "errors": errors,
         }
         self._record_trace(
             "get_run_receipt",
             arguments,
             ok=True,
-            summary=f"read receipt for {run_id} ({receipt['status']})",
+            summary=(
+                f"aggregated {sum(by_status.values())} runs "
+                f"(returned {len(receipts)}, {len(errors)} errors)"
+            ),
         )
-        return json.dumps(receipt, ensure_ascii=False, indent=2)
+        return json.dumps(aggregate, ensure_ascii=False, indent=2)
 
 
 class ZeusService:
@@ -1032,11 +1525,13 @@ class ZeusService:
         provider: LLMProvider,
         config: ZeusConfig | None = None,
         run_dispatcher: ZeusRunDispatcher | None = None,
+        execution_tracker: RunExecutionTracker | None = None,
     ) -> None:
         self.store = store
         self.provider = provider
         self.config = config or ZeusConfig()
         self._run_dispatcher = run_dispatcher
+        self._execution_tracker = execution_tracker
 
     def build_workflow_catalog(self) -> list[dict[str, Any]]:
         catalog = load_workflow_catalog(self.config.custom_workflows)
@@ -1127,6 +1622,7 @@ class ZeusService:
                 "task_type": req.task_type,
                 "base_ref": req.base_ref,
                 "scope_paths": list(req.scope_paths),
+                "scope_enforcement": req.scope_enforcement,
                 "dispatched_by": "zeus",
                 "zeus_thread_id": thread.thread_id,
                 "zeus_rationale": req.rationale,
@@ -1153,12 +1649,10 @@ class ZeusService:
 
         return _dispatch
 
-    def _build_turn_prompt(
+    def _build_context_preamble(
         self,
         *,
         thread: ZeusThread,
-        history: Sequence[ZeusMessage],
-        user_message: str,
         catalog_summary: Sequence[Mapping[str, Any]],
         constraints: Sequence[str],
     ) -> str:
@@ -1171,6 +1665,8 @@ class ZeusService:
         ]
         if self.config.default_base_ref:
             ws_lines.append(f"default_base_ref: {self.config.default_base_ref}")
+        if self.config.default_scope_enforcement:
+            ws_lines.append(f"default_scope_enforcement: {self.config.default_scope_enforcement}")
         if constraints:
             ws_lines.append(
                 "explicit_constraints: " + json.dumps(list(constraints), ensure_ascii=False)
@@ -1182,41 +1678,172 @@ class ZeusService:
             flags = [
                 f"family={wf['family']}",
                 f"autonomy={wf['autonomy']}",
+                f"cost={wf['cost_tier']}",
                 f"stop_after={wf['stop_after']}",
                 f"mode={wf['dispatch_mode']}",
+                "mutates=yes" if wf["mutates_workspace"] else "mutates=no",
+                f"scope={wf['default_scope_enforcement']}",
             ]
+            if wf["requires_workspace"]:
+                flags.append("requires_ws=yes")
             if wf["requires_hillclimb_config"]:
                 flags.append("REQUIRES=hillclimb_config")
+            cue = str(wf.get("routing_cue") or wf.get("description") or "").strip()
             scenarios = "; ".join(wf["applicable_scenarios"][:3])
             anti = "; ".join(wf["anti_patterns"][:2])
-            wf_lines.append(
-                f"- `{wf['name']}` ({', '.join(flags)})\n"
-                f"  use: {scenarios}\n"
-                f"  avoid: {anti}"
-            )
+            detail_lines = [f"- `{wf['name']}` ({', '.join(flags)})"]
+            if cue:
+                detail_lines.append(f"  cue: {cue}")
+            if scenarios:
+                detail_lines.append(f"  use: {scenarios}")
+            if anti:
+                detail_lines.append(f"  avoid: {anti}")
+            wf_lines.append("\n".join(detail_lines))
         sections.append("## Available Workflows\n" + "\n".join(wf_lines))
-
-        if history:
-            recent = list(history[-self.config.history_limit :])
-            rendered: list[str] = []
-            budget = self.config.history_char_budget
-            for msg in reversed(recent):
-                run_note = ""
-                if msg.dispatched_runs:
-                    tags = ", ".join(
-                        f"{r.workflow_name}:{r.run_id}" for r in msg.dispatched_runs
-                    )
-                    run_note = f" [dispatched: {tags}]"
-                line = f"[{msg.role}]{run_note}: {msg.content}"
-                if budget - len(line) < 0 and rendered:
-                    break
-                budget -= len(line)
-                rendered.append(line)
-            rendered.reverse()
-            sections.append("## Conversation History\n" + "\n".join(rendered))
-
-        sections.append(f"## Current User Message\n{user_message}")
         return "\n\n".join(sections)
+
+    @staticmethod
+    def _is_failed_empty_assistant_turn(msg: ZeusMessage) -> bool:
+        return (
+            msg.role == "assistant"
+            and not msg.dispatched_runs
+            and msg.content.startswith("Zeus stopped (provider_error:")
+        )
+
+    def _build_turn_messages(
+        self,
+        *,
+        thread: ZeusThread,
+        history: Sequence[ZeusMessage],
+        user_message: str,
+        catalog_summary: Sequence[Mapping[str, Any]],
+        constraints: Sequence[str],
+    ) -> list[ChatMessage]:
+        preamble = self._build_context_preamble(
+            thread=thread,
+            catalog_summary=catalog_summary,
+            constraints=constraints,
+        )
+        # Group cleaned history into complete (user, assistant) turn pairs so Q&A pairs are
+        # never split or orphaned when sliced by history_limit, and enforce one unified
+        # history_char_budget across verbatim tail + dispatched run ledger + folded summary.
+        turn_units: list[list[ZeusMessage]] = []
+        idx = 0
+        raw_recent = (
+            list(history[-self.config.history_limit :])
+            if self.config.history_limit > 0
+            else []
+        )
+        while idx < len(raw_recent):
+            cur = raw_recent[idx]
+            if cur.role == "user":
+                if idx + 1 < len(raw_recent) and raw_recent[idx + 1].role == "assistant":
+                    nxt = raw_recent[idx + 1]
+                    if not self._is_failed_empty_assistant_turn(nxt):
+                        turn_units.append([cur, nxt])
+                    idx += 2
+                    continue
+                idx += 1
+                continue
+            # Drop orphaned assistant messages whose user prompt was sliced off or missing.
+            idx += 1
+
+        def _render_msg(msg: ZeusMessage) -> ChatMessage:
+            content = msg.content
+            if msg.dispatched_runs:
+                tags = ", ".join(
+                    f"{r.workflow_name}:{r.run_id}({r.status})" for r in msg.dispatched_runs
+                )
+                content = f"{content}\n[dispatched: {tags}]"
+            role: Literal["user", "assistant"] = "user" if msg.role == "user" else "assistant"
+            return ChatMessage(role=role, content=content)
+
+        budget = max(0, self.config.history_char_budget)
+        recent_cap = max(2, self.config.history_recent_messages)
+
+        # 1) Build pinned dispatched-runs ledger strictly within budget.
+        all_dispatched_lines: list[str] = []
+        seen_runs: set[str] = set()
+        for unit in turn_units:
+            for msg in unit:
+                for run in msg.dispatched_runs:
+                    if run.run_id in seen_runs:
+                        continue
+                    seen_runs.add(run.run_id)
+                    scope_note = (
+                        f" scope={','.join(run.scope_paths[:4])}" if run.scope_paths else ""
+                    )
+                    all_dispatched_lines.append(
+                        f"- {run.run_id}: {run.workflow_name} [{run.status}] "
+                        f"{run.title}{scope_note}"
+                    )
+
+        ledger_header = "## Thread Dispatched Runs Ledger\n"
+        summary_header = "## Folded Earlier Conversation Summary\n"
+        used_chars = 0
+        dispatched_ledger: list[str] = []
+        if all_dispatched_lines and budget > len(ledger_header):
+            ledger_cap = min(budget, max(len(ledger_header), budget // 2))
+            ledger_used = len(ledger_header)
+            for line in reversed(all_dispatched_lines[-20:]):
+                cost = len(line) + (1 if dispatched_ledger else 0)
+                if ledger_used + cost > ledger_cap:
+                    break
+                dispatched_ledger.append(line)
+                ledger_used += cost
+            dispatched_ledger.reverse()
+            if dispatched_ledger:
+                used_chars += ledger_used
+
+        # 2) Pack newest whole turn units verbatim without splitting any user+assistant pair.
+        selected_units: list[list[ChatMessage]] = []
+        selected_msg_count = 0
+        split_at = 0
+        for u_idx in range(len(turn_units) - 1, -1, -1):
+            unit_msgs = [_render_msg(m) for m in turn_units[u_idx]]
+            unit_chars = sum(len(m.content) for m in unit_msgs)
+            if (
+                selected_msg_count + len(unit_msgs) > recent_cap
+                or used_chars + unit_chars > budget
+            ):
+                split_at = u_idx + 1
+                break
+            selected_units.append(unit_msgs)
+            selected_msg_count += len(unit_msgs)
+            used_chars += unit_chars
+        selected_units.reverse()
+        verbatim_tail = [m for unit in selected_units for m in unit]
+
+        # 3) Fold earlier turns strictly within remaining budget.
+        folded_lines: list[str] = []
+        folded_source = [m for unit in turn_units[:split_at] for m in unit]
+        remaining = budget - used_chars
+        if folded_source and remaining > len(summary_header) + 16:
+            folded_used = len(summary_header)
+            for msg in folded_source:
+                snippet = " ".join(msg.content.split())[:100]
+                line = f"- [{msg.role}] {snippet}"
+                cost = len(line) + (1 if folded_lines else 0)
+                if folded_used + cost > remaining:
+                    avail = remaining - folded_used - (1 if folded_lines else 0)
+                    if avail >= 16:
+                        folded_lines.append(line[:avail])
+                    break
+                folded_lines.append(line)
+                folded_used += cost
+
+        system_parts = [_ZEUS_SYSTEM_PROMPT.strip(), preamble]
+        if dispatched_ledger:
+            system_parts.append(ledger_header + "\n".join(dispatched_ledger))
+        if folded_lines:
+            system_parts.append(summary_header + "\n".join(folded_lines))
+
+        messages: list[ChatMessage] = [
+            ChatMessage(role="system", content="\n\n".join(system_parts))
+        ]
+        messages.extend(verbatim_tail)
+        messages.append(ChatMessage(role="user", content=user_message))
+        return messages
 
     def send_message(
         self,
@@ -1283,14 +1910,18 @@ class ZeusService:
             workspace_id=thread.workspace_id,
             default_workspace_mode=self.config.default_workspace_mode,
             default_base_ref=self.config.default_base_ref,
+            default_scope_paths=self.config.default_scope_paths,
+            default_scope_enforcement=self.config.default_scope_enforcement,
             inherited_constraints=constraints,
             default_hillclimb_config=hillclimb_config,
             max_dispatches_per_turn=self.config.max_dispatches_per_turn,
             require_explicit_hillclimb_config=self.config.require_explicit_hillclimb_config,
             freshness_check=_check_turn_fresh,
             turn_fence=turn_fence,
+            thread_id=thread.thread_id,
+            execution_tracker=self._execution_tracker,
         )
-        user_prompt = self._build_turn_prompt(
+        initial_messages = self._build_turn_messages(
             thread=thread,
             history=prior_history,
             user_message=clean_message,
@@ -1300,8 +1931,7 @@ class ZeusService:
         loop_result = _run_zeus_router_turn(
             provider=self.provider,
             toolkit=toolkit,
-            system_prompt=_ZEUS_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
+            initial_messages=initial_messages,
             max_steps=self.config.max_steps,
             temperature=self.config.temperature,
         )
@@ -1378,16 +2008,12 @@ def _run_zeus_router_turn(
     *,
     provider: LLMProvider,
     toolkit: ZeusToolkit,
-    system_prompt: str,
-    user_prompt: str,
+    initial_messages: Sequence[ChatMessage],
     max_steps: int,
     temperature: float,
 ) -> _ZeusRouterOutcome:
     """Bounded read-only CoS routing turn over Zeus's control/read tools."""
-    messages: list[ChatMessage] = [
-        ChatMessage(role="system", content=system_prompt),
-        ChatMessage(role="user", content=user_prompt),
-    ]
+    messages: list[ChatMessage] = list(initial_messages)
     tools = toolkit.tool_specs()
     pre_tool_hook = toolkit.as_pre_tool_hook()
     limit = max(1, max_steps)
@@ -1482,6 +2108,8 @@ def _run_zeus_router_turn(
 
 
 __all__ = [
+    "RunExecutionTracker",
+    "ScopeEnforcement",
     "ZeusConfig",
     "ZeusDispatchRequest",
     "ZeusRunDispatcher",

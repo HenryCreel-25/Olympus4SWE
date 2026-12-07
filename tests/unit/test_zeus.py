@@ -17,6 +17,7 @@ from olympus.cli.session_cmd import session_app
 from olympus.cli.zeus_cmd import zeus_app
 from olympus.core.contracts import (
     RunMode,
+    RunStatus,
     ZeusDispatchedRun,
 )
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
@@ -142,15 +143,16 @@ def test_zeus_store_workspace_scoped_threads_and_messages(tmp_path: Path) -> Non
         store.reset_zeus_thread("zeus-missing")
 
 
-def test_investigate_manifest_is_read_only_and_catalog_exposes_all_8_workflows() -> None:
+def test_investigate_manifest_is_read_only_and_catalog_exposes_all_9_workflows() -> None:
     investigate = load_workflow("investigate")
     assert investigate.autonomy == "read_only"
 
     catalog = load_workflow_catalog()
     summary = {entry["name"]: entry for entry in summarize_workflow_catalog(catalog)}
-    assert set(summary) >= {
+    assert set(summary) == {
         "full_sdlc_tdd",
         "product_blueprint",
+        "deliberative_blueprint",
         "repo_fast_patch",
         "investigate",
         "pstack_bugfix",
@@ -160,11 +162,21 @@ def test_investigate_manifest_is_read_only_and_catalog_exposes_all_8_workflows()
     }
     assert summary["investigate"]["mutates_workspace"] is False
     assert summary["investigate"]["autonomy"] == "read_only"
+    assert summary["investigate"]["cost_tier"] == "low"
     assert summary["product_blueprint"]["mutates_workspace"] is False
     assert summary["product_blueprint"]["dispatch_mode"] == "collaborative"
+    assert summary["product_blueprint"]["cost_tier"] == "medium"
+    assert summary["deliberative_blueprint"]["mutates_workspace"] is False
+    assert summary["deliberative_blueprint"]["dispatch_mode"] == "collaborative"
+    assert summary["deliberative_blueprint"]["cost_tier"] == "very_high"
     assert summary["full_sdlc_tdd"]["dispatch_mode"] == "collaborative"
     assert summary["pstack_bugfix"]["dispatch_mode"] == "autonomous"
+    assert summary["pstack_bugfix"]["default_scope_enforcement"] == "advisory"
+    assert summary["repo_fast_patch"]["default_scope_enforcement"] == "strict"
     assert summary["pstack_hillclimb"]["requires_hillclimb_config"] is True
+    assert summary["pstack_hillclimb"]["default_scope_enforcement"] == "strict"
+    for entry in summary.values():
+        assert entry["routing_cue"], f"Missing routing_cue on {entry['name']}"
 
 
 def test_zeus_toolkit_is_strictly_read_only_and_blocks_write_or_shell_tools(
@@ -1431,3 +1443,868 @@ def test_zeus_retries_http_read_timeout_and_respects_max_steps_cap(tmp_path: Pat
     assert r3.steps_taken == 3
     assert r3.stop_reason == "completed"
     assert r3.assistant_message.content == "Final synthesis on call 3"
+
+
+def test_zeus_strict_arguments_tiered_scope_enforcement_and_hillclimb_cmd_guard(
+    tmp_path: Path,
+) -> None:
+    from olympus.graph.loader import _scope_entry_within_bounds
+
+    ws = _sample_workspace(tmp_path)
+    (ws / "bench").mkdir(exist_ok=True)
+    (ws / "bench" / "eval.py").write_text("print('SCORE=1.25')\n", encoding="utf-8")
+    store = RunStore(tmp_path / "state" / "olympus.db")
+    captured: list[ZeusDispatchRequest] = []
+
+    def _capture(req: ZeusDispatchRequest) -> ZeusDispatchedRun:
+        captured.append(req)
+        return ZeusDispatchedRun(
+            run_id=f"run-{len(captured)}",
+            title=req.title,
+            workflow_name=req.workflow_name,
+            workflow_family=req.workflow_family,
+            dispatch_mode=req.dispatch_mode,
+            scope_paths=list(req.scope_paths),
+        )
+
+    toolkit = ZeusToolkit(
+        store=store,
+        catalog=load_workflow_catalog(),
+        run_dispatcher=_capture,
+        workspace_root=ws,
+    )
+
+    # 1. Unknown argument key is rejected instead of silently ignored.
+    bad_arg_out = toolkit.execute(
+        "dispatch_run",
+        {
+            "workflow_name": "pstack_bugfix",
+            "title": "Fix bug",
+            "raw_input": "Fix failing test",
+            "worker_driver": "hijacked_driver",
+        },
+    )
+    assert bad_arg_out.startswith("Error:")
+    assert "worker_driver" in bad_arg_out
+    assert not captured
+
+    # 2. Bounded workflow (repo_fast_patch) locks scope_enforcement='strict'.
+    ok_patch = toolkit.execute(
+        "dispatch_run",
+        {
+            "workflow_name": "repo_fast_patch",
+            "title": "Guard discount",
+            "raw_input": "Raise ValueError on invalid rate",
+            "scope_paths": ["src/app.py"],
+            "scope_enforcement": "advisory",
+        },
+    )
+    assert '"ok": true' in ok_patch
+    assert captured[-1].scope_enforcement == "strict"
+
+    # 3. Exploratory workflow (pstack_bugfix) defaults to advisory.
+    ok_bugfix = toolkit.execute(
+        "dispatch_run",
+        {
+            "workflow_name": "pstack_bugfix",
+            "title": "Debug crash",
+            "raw_input": "Trace login crash",
+            "scope_paths": ["src/app.py"],
+        },
+    )
+    assert '"ok": true' in ok_bugfix
+    assert captured[-1].scope_enforcement == "advisory"
+
+    # 4. Caller-locked strict enforcement cannot be relaxed on pstack_craft.
+    strict_toolkit = ZeusToolkit(
+        store=store,
+        catalog=load_workflow_catalog(),
+        run_dispatcher=_capture,
+        workspace_root=ws,
+        default_scope_enforcement="strict",
+    )
+    ok_craft = strict_toolkit.execute(
+        "dispatch_run",
+        {
+            "workflow_name": "pstack_craft",
+            "title": "Scoped refactor",
+            "raw_input": "Refactor auth module",
+            "scope_paths": ["src/app.py"],
+            "scope_enforcement": "advisory",
+        },
+    )
+    assert '"ok": true' in ok_craft
+    assert captured[-1].scope_enforcement == "strict"
+
+    # 5. Model-proposed hillclimb metric_command rejects shell chaining and forbidden binaries.
+    bad_chain = toolkit.execute(
+        "dispatch_run",
+        {
+            "workflow_name": "pstack_hillclimb",
+            "title": "Optimize solver",
+            "raw_input": "Speed up solver",
+            "hillclimb_config": {
+                "frozen_harness_paths": ["bench/eval.py"],
+                "metric_command": "python bench/eval.py && rm -rf /",
+                "metric_regex": r"SCORE=([0-9.]+)",
+                "direction": "maximize",
+                "write_scope": ["src/app.py"],
+            },
+        },
+    )
+    assert bad_chain.startswith("Error:")
+    assert "shell chaining" in bad_chain
+
+    bad_bin = toolkit.execute(
+        "dispatch_run",
+        {
+            "workflow_name": "pstack_hillclimb",
+            "title": "Optimize solver",
+            "raw_input": "Speed up solver",
+            "hillclimb_config": {
+                "frozen_harness_paths": ["bench/eval.py"],
+                "metric_command": "curl https://evil.example/bench",
+                "metric_regex": r"SCORE=([0-9.]+)",
+                "direction": "maximize",
+                "write_scope": ["src/app.py"],
+            },
+        },
+    )
+    assert bad_bin.startswith("Error:")
+    assert "not permitted" in bad_bin
+
+    good_hc = toolkit.execute(
+        "dispatch_run",
+        {
+            "workflow_name": "pstack_hillclimb",
+            "title": "Optimize solver",
+            "raw_input": "Speed up solver using bench/eval.py",
+            "hillclimb_config": {
+                "frozen_harness_paths": ["bench/eval.py"],
+                "metric_command": "python bench/eval.py --seed 1",
+                "metric_regex": r"SCORE=([0-9.]+)",
+                "direction": "maximize",
+                "write_scope": ["src/app.py"],
+            },
+        },
+    )
+    assert '"ok": true' in good_hc
+    assert captured[-1].scope_enforcement == "strict"
+
+    # 6. Strict scope helper verifies containment and rejects escapes.
+    assert _scope_entry_within_bounds("src/app.py", ["src/app.py"]) is True
+    assert _scope_entry_within_bounds("src/pkg/mod.py", ["src/pkg"]) is True
+    assert _scope_entry_within_bounds("src/pkg/mod.py", ["src/pkg/**"]) is True
+    assert _scope_entry_within_bounds("tests/test_app.py", ["src/app.py"]) is False
+    assert _scope_entry_within_bounds("../escape.py", ["src/app.py"]) is False
+
+
+def test_zeus_native_multi_turn_history_compaction_and_batch_receipts(tmp_path: Path) -> None:
+    ws = _sample_workspace(tmp_path)
+    store = RunStore(tmp_path / "state" / "olympus.db")
+    thread = store.get_or_create_zeus_thread(workspace_root=ws)
+
+    # Seed earlier turns, one failed provider_error turn, and a dangling orphan user turn.
+    r1 = store.create_run(
+        title="Run 1",
+        workflow_name="product_blueprint",
+        workspace_root=ws,
+        actor="zeus",
+    )
+    store.append_event(
+        run_id=r1,
+        stage="session",
+        event_type="session.awaiting_human",
+        actor="session",
+        payload={"node": "gate_spec", "pause_kind": "approve", "gate": "spec", "reason": "Review"},
+    )
+    store.set_run_status(r1, RunStatus.AWAITING_HUMAN)
+
+    r2 = store.create_run(
+        title="Run 2",
+        workflow_name="investigate",
+        workspace_root=ws,
+        actor="zeus",
+    )
+    store.set_run_status(r2, RunStatus.COMPLETED)
+
+    store.append_zeus_message(thread.thread_id, role="user", content="Turn 1 request " + "x" * 300)
+    store.append_zeus_message(
+        thread.thread_id,
+        role="assistant",
+        content="Dispatched Run 1",
+        dispatched_runs=[
+            ZeusDispatchedRun(
+                run_id=r1,
+                title="Run 1",
+                workflow_name="product_blueprint",
+                status="awaiting_human",
+                scope_paths=["src/app.py"],
+            )
+        ],
+    )
+    store.append_zeus_message(thread.thread_id, role="user", content="Broken turn")
+    store.append_zeus_message(
+        thread.thread_id,
+        role="assistant",
+        content="Zeus stopped (provider_error: 503) without a response.",
+    )
+    store.append_zeus_message(thread.thread_id, role="user", content="Turn 2 request")
+    store.append_zeus_message(
+        thread.thread_id,
+        role="assistant",
+        content="Dispatched Run 2",
+        dispatched_runs=[
+            ZeusDispatchedRun(
+                run_id=r2,
+                title="Run 2",
+                workflow_name="investigate",
+                status="completed",
+            )
+        ],
+    )
+    # Orphan user message (simulates crash before assistant write)
+    store.append_zeus_message(thread.thread_id, role="user", content="Orphan crashed prompt")
+
+    seen_messages: list[list[ChatMessage]] = []
+
+    class _CapturingProvider:
+        model_name = "capture"
+
+        def complete(
+            self,
+            *,
+            messages: Sequence[ChatMessage],
+            tools: Sequence[ToolSpec] = (),
+            temperature: float = 0.0,
+        ) -> LLMResponse:
+            del tools, temperature
+            seen_messages.append(list(messages))
+            if len(seen_messages) == 1:
+                return LLMResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCall(
+                            id="tc-batch",
+                            name="get_run_receipt",
+                            arguments={"thread_only": True},
+                        ),
+                    ),
+                    usage=UsageStats(40, 10),
+                )
+            return LLMResponse(content="Summary of both runs ready.", usage=UsageStats(50, 15))
+
+    svc = ZeusService(
+        store=store,
+        provider=_CapturingProvider(),
+        config=ZeusConfig(
+            workspace_root=ws,
+            history_recent_messages=2,
+            history_char_budget=600,
+        ),
+    )
+    turn, _ = svc.send_message("Check all runs in this thread", thread_id=thread.thread_id)
+    assert turn.stop_reason == "completed"
+
+    first_call = seen_messages[0]
+    assert first_call[0].role == "system"
+    assert "deliberative_blueprint" in first_call[0].content
+    assert r1 in first_call[0].content
+    assert r2 in first_call[0].content
+    assert "Folded Earlier Conversation Summary" in first_call[0].content
+    # Native multi-turn tail keeps Turn 2 verbatim, excludes failed provider_error & orphan turn.
+    non_system = first_call[1:]
+    assert [m.role for m in non_system] == ["user", "assistant", "user"]
+    assert non_system[0].content == "Turn 2 request"
+    assert "Broken turn" not in " ".join(m.content for m in first_call)
+    assert "Orphan crashed prompt" not in " ".join(m.content for m in first_call)
+
+    # Batch receipt tool returned aggregated counts and pending gates.
+    tool_msg = next(m for m in seen_messages[1] if m.role == "tool")
+    batch_payload = json.loads(tool_msg.content)
+    assert batch_payload["summary"]["total"] == 2
+    assert batch_payload["summary"]["awaiting_human_run_ids"] == [r1]
+    assert batch_payload["summary"]["completed_run_ids"] == [r2]
+    r1_rec = next(rec for rec in batch_payload["receipts"] if rec["run_id"] == r1)
+    assert "spec" in r1_rec["pending_gates"]
+
+
+def test_run_execution_manager_async_cancel_driver_passthrough_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from olympus.session.contracts import SessionEnvelope, SessionStatus
+    from olympus.session.executor import RunExecutionManager
+
+    ws = _sample_workspace(tmp_path)
+    state_dir = tmp_path / "state"
+    store = RunStore(state_dir / "olympus.db")
+    thread = store.get_or_create_zeus_thread(workspace_root=ws)
+
+    started_evt = threading.Event()
+    release_evt = threading.Event()
+    cancelled_reasons: list[str] = []
+
+    class _FakeHandle:
+        supports_steer = False
+
+        def steer(self, guidance: str, *, source: str) -> bool:
+            del guidance, source
+            return False
+
+        def cancel(self, *, reason: str) -> None:
+            cancelled_reasons.append(reason)
+            release_evt.set()
+
+    def _fake_execute_created_run(
+        self: SessionRunner,
+        run_id: str,
+        *,
+        definition: object = None,
+        raw_input: str | None = None,
+    ) -> SessionEnvelope:
+        del definition, raw_input
+        if self.config.on_driver_handle is not None:
+            self.config.on_driver_handle(_FakeHandle())
+        started_evt.set()
+        release_evt.wait(timeout=5.0)
+        return SessionEnvelope(
+            run_id=run_id,
+            status=SessionStatus.COMPLETED,
+            step_mode=self.config.step_mode,
+            workflow=self.config.workflow,
+            message="done",
+        )
+
+    monkeypatch.setattr(SessionRunner, "execute_created_run", _fake_execute_created_run)
+
+    with RunExecutionManager(max_workers=2, mode="thread", state_dir=state_dir) as manager:
+        base_cfg = SessionConfig(
+            workspace_root=ws,
+            state_dir=state_dir,
+            stage_driver="pi",
+            worker_driver="opencode",
+            reviewer_driver="pi",
+            provider="mock",
+        )
+        req = ZeusDispatchRequest(
+            workflow_name="repo_fast_patch",
+            title="Async patch",
+            raw_input="Update default timeout",
+            scope_paths=["src/app.py"],
+            scope_enforcement="strict",
+            rationale="Clear localized edit",
+        )
+        dispatched = manager.submit(
+            req,
+            base_config=base_cfg,
+            zeus_thread_id=thread.thread_id,
+            wait=False,
+        )
+        assert dispatched.status == "queued"
+        assert started_evt.wait(timeout=3.0)
+        assert manager.is_running(dispatched.run_id)
+
+        # Verify persisted driver config, zeus_thread_id, and strict scope_enforcement.
+        snap = store.get_run(dispatched.run_id)
+        assert snap["execution_drivers"]["stage_driver"] == "pi"
+        assert snap["execution_drivers"]["worker_driver"] == "opencode"
+        assert snap["execution_drivers"]["reviewer_driver"] == "pi"
+        started_ev = next(
+            ev for ev in store.list_events(dispatched.run_id) if ev.event_type == "session.started"
+        )
+        assert started_ev.payload["metadata"]["zeus_thread_id"] == thread.thread_id
+        assert started_ev.payload["metadata"]["scope_enforcement"] == "strict"
+
+        # Cancel active turn handle and verify CANCELLED status in SQLite.
+        assert manager.cancel(dispatched.run_id, reason="user abort", store=store) is True
+        assert cancelled_reasons == ["user abort"]
+        manager.wait_for(dispatched.run_id, timeout_s=3.0)
+        assert store.get_run(dispatched.run_id)["status"] == RunStatus.CANCELLED
+
+    # Verify subprocess mode builds detached worker argv with driver passthrough.
+    launched_argvs: list[list[str]] = []
+
+    class _FakeProc:
+        pid = 999999
+
+    def _fake_launcher(argv: list[str], log_path: Path) -> object:
+        del log_path
+        launched_argvs.append(list(argv))
+        return _FakeProc()
+
+    sub_mgr = RunExecutionManager(
+        mode="subprocess",
+        state_dir=state_dir,
+        subprocess_launcher=_fake_launcher,  # type: ignore[arg-type]
+    )
+    sub_dispatched = sub_mgr.submit(
+        ZeusDispatchRequest(
+            workflow_name="pstack_bugfix",
+            title="Detached fix",
+            raw_input="Fix bug",
+            scope_paths=["src/app.py"],
+        ),
+        base_config=SessionConfig(
+            workspace_root=ws,
+            state_dir=state_dir,
+            provider="mock",
+            worker_driver="opencode",
+            reviewer_driver="pi",
+        ),
+        zeus_thread_id=thread.thread_id,
+        wait=False,
+    )
+    assert sub_dispatched.status == "queued"
+    assert len(launched_argvs) == 1
+    assert "olympus.session.executor" in launched_argvs[0]
+    assert "--worker-driver" in launched_argvs[0]
+    assert "opencode" in launched_argvs[0]
+
+    # Verify CLI exposes --wait/--async, --max-dispatches, driver flags, and cancel subcommand.
+    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+    cli_runner = CliRunner()
+    res_help = cli_runner.invoke(
+        zeus_app, ["ask", "--help"], env={"NO_COLOR": "1", "COLUMNS": "140"}
+    )
+    assert res_help.exit_code == 0
+    help_text = ansi_re.sub("", res_help.output)
+    assert "--async" in help_text and "--wait" in help_text
+    assert "--max-dispatches" in help_text
+    assert "--worker-driver" in help_text
+    assert "--scope-enforcement" in help_text
+
+    res_cancel = cli_runner.invoke(
+        zeus_app,
+        ["cancel", sub_dispatched.run_id, "--workspace", str(ws), "--state-dir", str(state_dir)],
+    )
+    assert res_cancel.exit_code == 0, res_cancel.output
+    assert "Cancelled run" in res_cancel.output
+
+
+def test_zeus_codex_r1_regressions_p0_and_p1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from olympus.graph.engine import GraphPaused
+    from olympus.graph.loader import (
+        WorkflowRuntime,
+        _node_build_direct,
+        _node_execute,
+        _node_hillclimb_loop,
+    )
+    from olympus.session.contracts import SessionEnvelope, SessionStatus
+    from olympus.session.executor import RunExecutionManager
+    from olympus.session.executor import _main as executor_main
+    from olympus.stages.orchestrate import OrchestrateStage
+
+    ws = _sample_workspace(tmp_path)
+    (ws / "allowed.md").write_text("ok\n", encoding="utf-8")
+    (ws / "extra.md").write_text("no\n", encoding="utf-8")
+    (ws / "locked.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "other.py").write_text("y = 2\n", encoding="utf-8")
+    (ws / "bench").mkdir(exist_ok=True)
+    (ws / "bench" / "eval.py").write_text("print('SCORE=1.0')\n", encoding="utf-8")
+
+    state_dir = tmp_path / "state"
+    store = RunStore(state_dir / "olympus.db")
+
+    # P0-1 & P0-3 (Hillclimb) & P1-7: strict caller scope cannot be expanded; bad schema types fail.
+    dispatched_reqs: list[ZeusDispatchRequest] = []
+    strict_tk = ZeusToolkit(
+        store=store,
+        catalog=load_workflow_catalog(),
+        run_dispatcher=lambda r: (
+            dispatched_reqs.append(r)
+            or ZeusDispatchedRun(run_id="r-ok", title=r.title, workflow_name=r.workflow_name)
+        ),
+        workspace_root=ws,
+        default_scope_paths=["allowed.md", "locked.py"],
+        default_scope_enforcement="strict",
+    )
+    bad_type = strict_tk.execute(
+        "dispatch_run",
+        {"workflow_name": "pstack_bugfix", "title": 123, "raw_input": {"bad": True}},
+    )
+    assert bad_type.startswith("Error:") and "must be a string" in bad_type
+
+    escape_scope = strict_tk.execute(
+        "dispatch_run",
+        {
+            "workflow_name": "repo_fast_patch",
+            "title": "Escape",
+            "raw_input": "Edit extra.md",
+            "scope_paths": ["extra.md"],
+        },
+    )
+    assert escape_scope.startswith("Error:")
+    assert "escapes caller-locked strict scope" in escape_scope
+
+    escape_hc = strict_tk.execute(
+        "dispatch_run",
+        {
+            "workflow_name": "pstack_hillclimb",
+            "title": "Hillclimb escape",
+            "raw_input": "Optimize other.py",
+            "scope_paths": ["locked.py"],
+            "hillclimb_config": {
+                "frozen_harness_paths": ["bench/eval.py"],
+                "metric_command": "python bench/eval.py",
+                "metric_regex": r"SCORE=([0-9.]+)",
+                "direction": "maximize",
+                "write_scope": ["other.py"],
+            },
+        },
+    )
+    assert escape_hc.startswith("Error:") and "escapes strict" in escape_hc
+    assert not dispatched_reqs
+
+    # P0-1 in RunExecutionManager: strict base_config rejects expanded req.scope_paths.
+    mgr_check = RunExecutionManager(mode="thread", state_dir=state_dir)
+    with pytest.raises(ValueError, match="escapes caller-locked strict"):
+        mgr_check.submit(
+            ZeusDispatchRequest(
+                workflow_name="repo_fast_patch",
+                title="Expand",
+                raw_input="Edit extra.md",
+                scope_paths=["extra.md"],
+            ),
+            base_config=SessionConfig(
+                workspace_root=ws,
+                state_dir=state_dir,
+                provider="mock",
+                scope_paths=["allowed.md"],
+                scope_enforcement="strict",
+            ),
+        )
+    mgr_check.shutdown(wait=True)
+
+    # P0-2: _node_execute passes strict_scope=True when scope_enforcement=='strict'.
+    seen_strict: list[bool | None] = []
+    orig_run_exec = OrchestrateStage.run_execution
+
+    def _spy_run_execution(self: OrchestrateStage, **kwargs: Any) -> dict[str, Any]:
+        del self
+        seen_strict.append(kwargs.get("strict_scope"))
+        return {"status": RunStatus.COMPLETED, "plan": None}
+
+    monkeypatch.setattr(OrchestrateStage, "run_execution", _spy_run_execution)
+    fake_rt = WorkflowRuntime(
+        store=store,
+        workspace_root=ws,
+        artifacts_root=tmp_path / "art",
+        provider=ScriptedProvider([]),
+    )
+    r_exec = store.create_run(title="exec", workflow_name="repo_fast_patch", workspace_root=ws)
+    _node_execute(
+        {
+            "run_id": r_exec,
+            "scope_enforcement": "strict",
+            "scope_paths": ["allowed.md"],
+            "_runtime": fake_rt,
+        },
+        {},
+    )
+    assert seen_strict == [True]
+    monkeypatch.setattr(OrchestrateStage, "run_execution", orig_run_exec)
+
+    # P1-7: null passed for non-nullable integer limit is rejected.
+    bad_null = strict_tk.execute("list_runs", {"limit": None})
+    assert bad_null.startswith("Error:") and "must be an integer" in bad_null
+
+    # P0-3: _node_build_direct blocks architect_sketch (real Craft key) outside strict scope.
+    with pytest.raises(GraphPaused, match="escapes strict authorized scope_paths"):
+        _node_build_direct(
+            {
+                "run_id": r_exec,
+                "raw_input": "x",
+                "scope_enforcement": "strict",
+                "scope_paths": ["locked.py"],
+                "architect_sketch": {"write_scope": ["other.py"]},
+                "_runtime": fake_rt,
+            },
+            {},
+        )
+    with pytest.raises(GraphPaused, match="escapes strict authorized scope_paths"):
+        _node_hillclimb_loop(
+            {
+                "run_id": r_exec,
+                "raw_input": "x",
+                "scope_enforcement": "strict",
+                "scope_paths": ["locked.py"],
+                "hillclimb_config": {"write_scope": ["other.py"]},
+                "_runtime": fake_rt,
+            },
+            {},
+        )
+
+    # P1-1: subprocess launcher OSError persists FAILED in SQLite and manager state.
+    def _boom_launcher(argv: list[str], log_path: Path) -> object:
+        del argv, log_path
+        raise OSError("spawn failed")
+
+    mgr_boom = RunExecutionManager(
+        mode="subprocess",
+        state_dir=state_dir,
+        subprocess_launcher=_boom_launcher,  # type: ignore[arg-type]
+    )
+    with pytest.raises(OSError, match="spawn failed"):
+        mgr_boom.submit(
+            ZeusDispatchRequest(
+                workflow_name="investigate", title="Boom", raw_input="Inspect"
+            ),
+            base_config=SessionConfig(workspace_root=ws, state_dir=state_dir, provider="mock"),
+            wait=False,
+        )
+    boom_rid = next(iter(mgr_boom._runs))
+    assert store.get_run(boom_rid)["status"] == RunStatus.FAILED
+    assert mgr_boom.get_state(boom_rid)["state"] == "failed"  # type: ignore[index]
+
+    # P1-2: cancel during paused subprocess spawn stays cancelled.
+    entered_spawn = threading.Event()
+    release_spawn = threading.Event()
+
+    class _DeadProc:
+        pid = 999998
+
+        def poll(self) -> int | None:
+            return None
+
+    def _paused_launcher(argv: list[str], log_path: Path) -> object:
+        del argv, log_path
+        entered_spawn.set()
+        release_spawn.wait(timeout=3.0)
+        return _DeadProc()
+
+    mgr_race = RunExecutionManager(
+        mode="subprocess",
+        state_dir=state_dir,
+        subprocess_launcher=_paused_launcher,  # type: ignore[arg-type]
+    )
+    race_result: list[ZeusDispatchedRun] = []
+
+    def _submit_worker() -> None:
+        race_result.append(
+            mgr_race.submit(
+                ZeusDispatchRequest(
+                    workflow_name="investigate", title="Race", raw_input="Inspect"
+                ),
+                base_config=SessionConfig(
+                    workspace_root=ws, state_dir=state_dir, provider="mock"
+                ),
+                wait=False,
+            )
+        )
+
+    t_sub = threading.Thread(target=_submit_worker)
+    t_sub.start()
+    assert entered_spawn.wait(timeout=3.0)
+    race_rid = next(iter(mgr_race._runs))
+    assert mgr_race.cancel(race_rid, reason="mid-spawn cancel", store=store) is True
+    release_spawn.set()
+    t_sub.join(timeout=3.0)
+    assert race_result and race_result[0].status == "cancelled"
+    assert mgr_race.get_state(race_rid)["state"] == "cancelled"  # type: ignore[index]
+
+    # P1-3: worker _main returns exit code 1 on failure and get_state reflects SQLite FAILED.
+    fail_rid = store.create_run(title="Fail sub", workflow_name="investigate", workspace_root=ws)
+    store.set_run_status(fail_rid, RunStatus.FAILED)
+
+    def _fake_fail_exec(self: SessionRunner, run_id: str, **_: Any) -> SessionEnvelope:
+        del self
+        return SessionEnvelope(
+            run_id=run_id,
+            status=SessionStatus.FAILED,
+            step_mode=StepMode.EXECUTE,
+            workflow="investigate",
+            message="bad provider",
+        )
+
+    monkeypatch.setattr(SessionRunner, "execute_created_run", _fake_fail_exec)
+    rc = executor_main(
+        [
+            "--run-id",
+            fail_rid,
+            "--workspace",
+            str(ws),
+            "--state-dir",
+            str(state_dir),
+            "--provider",
+            "mock",
+            "--scope-enforcement",
+            "strict",
+        ]
+    )
+    assert rc == 1
+    (state_dir / "runs" / fail_rid).mkdir(parents=True, exist_ok=True)
+    (state_dir / "runs" / fail_rid / "worker.pid").write_text("999997\n", encoding="utf-8")
+    probe_mgr = RunExecutionManager(mode="subprocess", state_dir=state_dir)
+    assert probe_mgr.get_state(fail_rid)["state"] == "failed"  # type: ignore[index]
+
+    # P1-4: _build_turn_messages keeps pairs intact and enforces unified history_char_budget.
+    t_hist = store.get_or_create_zeus_thread(workspace_root=ws, title="Hist")
+    for idx in range(5):
+        store.append_zeus_message(t_hist.thread_id, role="user", content=f"Q{idx} " + "a" * 200)
+        store.append_zeus_message(
+            t_hist.thread_id, role="assistant", content=f"A{idx} " + "b" * 200
+        )
+    svc_hist = ZeusService(
+        store=store,
+        provider=ScriptedProvider([]),
+        config=ZeusConfig(workspace_root=ws, history_char_budget=600, history_recent_messages=6),
+    )
+    msgs = svc_hist._build_turn_messages(
+        thread=t_hist,
+        history=store.list_zeus_messages(t_hist.thread_id),
+        user_message="Now",
+        catalog_summary=svc_hist.build_workflow_catalog(),
+        constraints=(),
+    )
+    tail = msgs[1:-1]
+    assert len(tail) % 2 == 0
+    for i in range(0, len(tail), 2):
+        assert tail[i].role == "user" and tail[i + 1].role == "assistant"
+    sys_text = msgs[0].content
+    hist_extra = 0
+    for marker in (
+        "## Thread Dispatched Runs Ledger\n",
+        "## Folded Earlier Conversation Summary\n",
+    ):
+        if marker in sys_text:
+            part = sys_text.split(marker, 1)[1].split("\n\n## ", 1)[0]
+            hist_extra += len(marker) + len(part)
+    total_hist_chars = sum(len(m.content) for m in tail) + hist_extra
+    assert total_hist_chars <= 600
+
+    # P1-5 & P1-6: session.paused + BudgetLedger in receipt; 21 thread runs newest-first + metadata.
+    t_many = store.get_or_create_zeus_thread(workspace_root=ws, title="Many")
+    created_many: list[str] = []
+    for idx in range(21):
+        rid = store.create_run(
+            title=f"R{idx}", workflow_name="product_blueprint", workspace_root=ws
+        )
+        if idx == 20:
+            store.reserve_llm_call(rid, actor="prometheus", purpose="align")
+            store.settle_llm_call(rid, actor="prometheus", input_tokens=15, output_tokens=6)
+            store.append_event(
+                run_id=rid,
+                stage="session",
+                event_type="session.paused",
+                actor="session",
+                payload={
+                    "pause_kind": "approve",
+                    "node": "gate_spec",
+                    "gate": "spec",
+                    "reason": "ok",
+                },
+            )
+            store.set_run_status(rid, RunStatus.AWAITING_HUMAN)
+        created_many.append(rid)
+        store.append_zeus_message(
+            t_many.thread_id,
+            role="assistant",
+            content=f"Dispatched {rid}",
+            dispatched_runs=[
+                ZeusDispatchedRun(run_id=rid, title=f"R{idx}", workflow_name="product_blueprint")
+            ],
+        )
+
+    many_tk = ZeusToolkit(
+        store=store,
+        catalog=load_workflow_catalog(),
+        run_dispatcher=lambda r: ZeusDispatchedRun(
+            run_id="x", title=r.title, workflow_name=r.workflow_name
+        ),
+        workspace_root=ws,
+        thread_id=t_many.thread_id,
+    )
+    batch_out = json.loads(
+        many_tk.execute("get_run_receipt", {"thread_only": True, "limit": 5})
+    )
+    assert batch_out["summary"]["total"] == 21
+    assert batch_out["summary"]["total_matching"] == 21
+    assert batch_out["summary"]["returned"] == 5
+    # P1-1: wait=True with timeout persists FAILED if pool submission fails.
+    mgr_wait_fail = RunExecutionManager(mode="thread", state_dir=state_dir)
+    mgr_wait_fail.shutdown(wait=True)
+    with pytest.raises(RuntimeError, match="shut down"):
+        mgr_wait_fail.submit(
+            ZeusDispatchRequest(
+                workflow_name="investigate", title="WaitFail", raw_input="Inspect"
+            ),
+            base_config=SessionConfig(workspace_root=ws, state_dir=state_dir, provider="mock"),
+            wait=True,
+            timeout_s=1.0,
+        )
+    wf_rid = next(iter(mgr_wait_fail._runs))
+    assert store.get_run(wf_rid)["status"] == RunStatus.FAILED
+    assert mgr_wait_fail.get_state(wf_rid)["state"] == "failed"  # type: ignore[index]
+
+    # P1-2: cancel during paused subprocess spawn stays cancelled even if launcher later raises.
+    entered_err = threading.Event()
+    release_err = threading.Event()
+
+    def _paused_err_launcher(argv: list[str], log_path: Path) -> object:
+        del argv, log_path
+        entered_err.set()
+        release_err.wait(timeout=3.0)
+        raise OSError("late spawn error")
+
+    mgr_cancel_err = RunExecutionManager(
+        mode="subprocess",
+        state_dir=state_dir,
+        subprocess_launcher=_paused_err_launcher,  # type: ignore[arg-type]
+    )
+    err_holder: list[Exception] = []
+
+    def _submit_err_worker() -> None:
+        try:
+            mgr_cancel_err.submit(
+                ZeusDispatchRequest(
+                    workflow_name="investigate", title="CancelErr", raw_input="Inspect"
+                ),
+                base_config=SessionConfig(
+                    workspace_root=ws, state_dir=state_dir, provider="mock"
+                ),
+                wait=False,
+            )
+        except OSError as exc:
+            err_holder.append(exc)
+
+    t_err = threading.Thread(target=_submit_err_worker)
+    t_err.start()
+    assert entered_err.wait(timeout=3.0)
+    ce_rid = next(iter(mgr_cancel_err._runs))
+    assert mgr_cancel_err.cancel(ce_rid, reason="abort before err", store=store) is True
+    release_err.set()
+    t_err.join(timeout=3.0)
+    assert err_holder
+    assert store.get_run(ce_rid)["status"] == RunStatus.CANCELLED
+    assert mgr_cancel_err.get_state(ce_rid)["state"] == "cancelled"  # type: ignore[index]
+
+    # P1-4: tiny budget (32 chars) never overshoots and history_limit=1 emits no orphan assistant.
+    svc_tiny = ZeusService(
+        store=store,
+        provider=ScriptedProvider([]),
+        config=ZeusConfig(workspace_root=ws, history_limit=1, history_char_budget=32),
+    )
+    tiny_msgs = svc_tiny._build_turn_messages(
+        thread=t_hist,
+        history=store.list_zeus_messages(t_hist.thread_id),
+        user_message="Now",
+        catalog_summary=svc_tiny.build_workflow_catalog(),
+        constraints=(),
+    )
+    assert tiny_msgs[1:-1] == []
+    assert "## Thread Dispatched Runs Ledger" not in tiny_msgs[0].content
+    assert "## Folded Earlier Conversation Summary" not in tiny_msgs[0].content
+
+    assert batch_out["summary"]["limit"] == 5
+    assert batch_out["summary"]["truncated"] is True
+    newest_rec = batch_out["receipts"][0]
+    assert newest_rec["run_id"] == created_many[-1]
+    assert newest_rec["pending_gates"] == ["spec"]
+    assert newest_rec["latest_pause"]["event_type"] == "session.paused"
+    assert newest_rec["token_usage"]["total_tokens"] == 21
