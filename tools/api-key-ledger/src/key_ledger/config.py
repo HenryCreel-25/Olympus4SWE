@@ -61,10 +61,42 @@ class Budget(Settings):
     total: Cap | None = None
 
 
+def _validate_upstream_url(value: str) -> str:
+    value = value.strip().rstrip("/")
+    if any(not 32 < ord(char) < 127 or char == "\\" for char in value):
+        raise ValueError("invalid upstream URL")
+    parts = urlsplit(value)
+    if (
+        parts.scheme not in {"https", "http"}
+        or not parts.hostname
+        or parts.username is not None
+        or "?" in value
+        or "#" in value
+        or parts.port == 0
+    ):
+        raise ValueError("expected an HTTP(S) base URL without credentials, query or fragment")
+    return value
+
+
+def _build_endpoint(dialect: Dialect, base_url: str) -> str:
+    base = base_url
+    path = urlsplit(base).path
+    needs_version = not path if dialect == "openai" else not path.endswith("/v1")
+    if needs_version:
+        base += "/v1"
+    return base + DIALECT_PATH[dialect]
+
+
 class Slot(Settings):
     key_alias: Identifier
     secret: SecretRef = Field(repr=False)
+    base_url: str | None = None
     budget: Budget = Field(default_factory=Budget)
+
+    @field_validator("base_url")
+    @classmethod
+    def upstream_url(cls, value: str | None) -> str | None:
+        return None if value is None else _validate_upstream_url(value)
 
 
 class Pool(Settings):
@@ -81,20 +113,7 @@ class Pool(Settings):
     @field_validator("base_url")
     @classmethod
     def upstream_url(cls, value: str) -> str:
-        value = value.strip().rstrip("/")
-        if any(not 32 < ord(char) < 127 or char == "\\" for char in value):
-            raise ValueError("invalid upstream URL")
-        parts = urlsplit(value)
-        if (
-            parts.scheme not in {"https", "http"}
-            or not parts.hostname
-            or parts.username is not None
-            or "?" in value
-            or "#" in value
-            or parts.port == 0
-        ):
-            raise ValueError("expected an HTTP(S) base URL without credentials, query or fragment")
-        return value
+        return _validate_upstream_url(value)
 
     @model_validator(mode="after")
     def check_pool(self) -> Self:
@@ -106,12 +125,13 @@ class Pool(Settings):
 
     @property
     def endpoint(self) -> str:
-        base = self.base_url
-        path = urlsplit(base).path
-        needs_version = not path if self.dialect == "openai" else not path.endswith("/v1")
-        if needs_version:
-            base += "/v1"
-        return base + DIALECT_PATH[self.dialect]
+        return _build_endpoint(self.dialect, self.base_url)
+
+    def endpoint_for(self, key_alias: str) -> str:
+        for slot in self.keys:
+            if slot.key_alias == key_alias:
+                return _build_endpoint(self.dialect, slot.base_url or self.base_url)
+        raise KeyError(key_alias)
 
 
 class Config(Settings):

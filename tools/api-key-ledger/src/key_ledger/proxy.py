@@ -451,7 +451,7 @@ class Gateway:
             async with asyncio.timeout_at(deadline):
                 outbound = httpx.Request(
                     "POST",
-                    pool.endpoint,
+                    pool.endpoint_for(attempt.key_alias),
                     content=body,
                     headers=_upstream_headers(request, pool, attempt.credential, streaming),
                 )

@@ -16,6 +16,7 @@ pools:
     keys:
       - key_alias: chat-a
         secret: env:LEDGER_CHAT_A
+        # base_url: https://dedicated-a.example.com/v1
         # budget: {daily: "3"}
       - key_alias: chat-b
         secret: env:LEDGER_CHAT_B

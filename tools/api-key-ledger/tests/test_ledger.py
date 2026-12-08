@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from pydantic import ValidationError
 
 from key_ledger.cli import main
 from key_ledger.config import (
@@ -99,6 +100,104 @@ def test_upstream_endpoint(dialect: str, base_url: str, endpoint: str) -> None:
         }
     )
     assert pool.endpoint == endpoint
+
+
+@pytest.mark.parametrize(
+    ("dialect", "pool_base", "slot_base", "pool_endpoint", "slot_endpoint"),
+    [
+        (
+            "openai",
+            "https://pool.test/v1/",
+            "https://slot-a.test/",
+            "https://pool.test/v1/chat/completions",
+            "https://slot-a.test/v1/chat/completions",
+        ),
+        (
+            "openai",
+            "https://pool.test/v1",
+            "https://slot-a.test/api/v3/",
+            "https://pool.test/v1/chat/completions",
+            "https://slot-a.test/api/v3/chat/completions",
+        ),
+        (
+            "anthropic",
+            "https://pool.test",
+            "https://slot-a.test/team",
+            "https://pool.test/v1/messages",
+            "https://slot-a.test/team/v1/messages",
+        ),
+        (
+            "anthropic",
+            "https://pool.test/team/v1/",
+            "https://slot-a.test/custom/v1/",
+            "https://pool.test/team/v1/messages",
+            "https://slot-a.test/custom/v1/messages",
+        ),
+    ],
+)
+def test_slot_base_url_override_and_endpoint_for(
+    dialect: str,
+    pool_base: str,
+    slot_base: str,
+    pool_endpoint: str,
+    slot_endpoint: str,
+) -> None:
+    pool = Pool.model_validate(
+        {
+            "dialect": dialect,
+            "base_url": pool_base,
+            "keys": [
+                {"key_alias": "override", "secret": "env:TEST_A", "base_url": slot_base},
+                {"key_alias": "omitted", "secret": "env:TEST_B"},
+                {"key_alias": "explicit-null", "secret": "env:TEST_C", "base_url": None},
+            ],
+        }
+    )
+    assert pool.endpoint == pool_endpoint
+    assert pool.endpoint_for("override") == slot_endpoint
+    assert pool.endpoint_for("omitted") == pool_endpoint
+    assert pool.endpoint_for("explicit-null") == pool_endpoint
+    assert pool.keys[0].base_url == slot_base.strip().rstrip("/")
+    assert pool.keys[1].base_url is None
+    assert pool.keys[2].base_url is None
+    with pytest.raises(KeyError) as missing:
+        pool.endpoint_for("unknown")
+    assert missing.value.args == ("unknown",)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "",
+        "   ",
+        "https://user:pass@slot.test/v1",
+        "https://slot.test/v1?debug=1",
+        "https://slot.test/v1#frag",
+        "ftp://slot.test/v1",
+        "https://slot.test:0/v1",
+        "https://slot.test/v1\\bad",
+    ],
+)
+def test_slot_base_url_rejects_invalid_urls(bad_url: str, tmp_path: Path) -> None:
+    pool_payload = {
+        "dialect": "openai",
+        "base_url": "https://pool.test/v1",
+        "keys": [{"key_alias": "a", "secret": "env:TEST_A", "base_url": bad_url}],
+    }
+    with pytest.raises(ValidationError):
+        Pool.model_validate(pool_payload)
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        yaml.safe_dump(
+            {"database": str(tmp_path / "ledger.sqlite3"), "pools": {"p": pool_payload}}
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError) as failure:
+        load_config(config_file)
+    if bad_url.strip():
+        assert bad_url not in str(failure.value)
 
 
 def test_concurrent_capped_pool_and_immutable_history(

@@ -11,7 +11,7 @@ import httpx
 import pytest
 from starlette.testclient import TestClient
 
-from key_ledger.config import Budget, Config, Credential
+from key_ledger.config import Budget, Config, Credential, resolve_credentials
 from key_ledger.ledger import Ledger
 from key_ledger.proxy import _cooldown, create_app
 
@@ -503,3 +503,131 @@ def test_upstream_read_timeout_returns_502_and_records_event(
         assert response.json()["error"]["code"] == "upstream_error"
         (event,) = client.get("/api/events").json()["events"]
         assert event["outcome"] == "upstream_error"
+
+
+def _multi_domain_pool(tmp_path: Path) -> tuple[Config, dict[tuple[str, str], Credential]]:
+    config = Config.model_validate(
+        {
+            "database": tmp_path / "ledger.sqlite3",
+            "pools": {
+                "chat": {
+                    "dialect": "openai",
+                    "base_url": "https://fallback.example.test/gateway/v1/",
+                    "rotation": "round_robin",
+                    "keys": [
+                        {
+                            "key_alias": "a",
+                            "secret": "env:LEDGER_SLOT_A",
+                            "base_url": "https://alpha.example.test/",
+                        },
+                        {
+                            "key_alias": "b",
+                            "secret": "env:LEDGER_SLOT_B",
+                            "base_url": "https://bravo.example.test/api/v3/",
+                        },
+                        {"key_alias": "c", "secret": "env:LEDGER_SLOT_C"},
+                    ],
+                }
+            },
+        }
+    )
+    credentials = resolve_credentials(
+        config,
+        {
+            "LEDGER_SLOT_A": "slot-secret-alpha",
+            "LEDGER_SLOT_B": "slot-secret-bravo",
+            "LEDGER_SLOT_C": "slot-secret-charlie",
+        },
+    )
+    return config, credentials
+
+
+def test_per_slot_base_url_round_robin_and_fallback(tmp_path: Path) -> None:
+    config, credentials = _multi_domain_pool(tmp_path)
+    observed: list[tuple[str, str]] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        observed.append((str(request.url), request.headers["authorization"]))
+        return httpx.Response(200, json={"model": "mock-model", "usage": OPENAI_USAGE})
+
+    app = create_app(config, credentials, transport=httpx.MockTransport(upstream))
+    with local_client(app) as client:
+        for _ in range(4):
+            response = client.post("/v1/chat/completions", json={"model": "mock-model"})
+            assert response.status_code == 200
+
+    expected_a = ("https://alpha.example.test/v1/chat/completions", "Bearer slot-secret-alpha")
+    expected_b = ("https://bravo.example.test/api/v3/chat/completions", "Bearer slot-secret-bravo")
+    expected_c = (
+        "https://fallback.example.test/gateway/v1/chat/completions",
+        "Bearer slot-secret-charlie",
+    )
+    assert observed == [expected_a, expected_b, expected_c, expected_a]
+
+
+def test_per_slot_base_url_sticky_pinning(tmp_path: Path) -> None:
+    config, credentials = _multi_domain_pool(tmp_path)
+    observed: list[tuple[str, str]] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        observed.append((str(request.url), request.headers["authorization"]))
+        return httpx.Response(200, json={"model": "mock-model", "usage": OPENAI_USAGE})
+
+    app = create_app(config, credentials, transport=httpx.MockTransport(upstream))
+    with local_client(app) as client:
+        for scope in ("scope-a", "scope-b", "scope-c", "scope-c", "scope-a", "scope-b"):
+            response = client.post(
+                "/v1/chat/completions",
+                json={"model": "mock-model"},
+                headers={"x-ledger-sticky-key": scope},
+            )
+            assert response.status_code == 200
+
+    expected_a = ("https://alpha.example.test/v1/chat/completions", "Bearer slot-secret-alpha")
+    expected_b = ("https://bravo.example.test/api/v3/chat/completions", "Bearer slot-secret-bravo")
+    expected_c = (
+        "https://fallback.example.test/gateway/v1/chat/completions",
+        "Bearer slot-secret-charlie",
+    )
+    assert observed == [expected_a, expected_b, expected_c, expected_c, expected_a, expected_b]
+
+
+def test_per_slot_base_url_rate_limit_failover(tmp_path: Path) -> None:
+    config, credentials = _multi_domain_pool(tmp_path)
+    observed: list[tuple[str, str]] = []
+    alpha_url = "https://alpha.example.test/v1/chat/completions"
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        observed.append((url, request.headers["authorization"]))
+        if url == alpha_url:
+            return httpx.Response(429, text="rate limited", headers={"retry-after": "120"})
+        return httpx.Response(200, json={"model": "mock-model", "usage": OPENAI_USAGE})
+
+    app = create_app(config, credentials, transport=httpx.MockTransport(upstream))
+    with local_client(app) as client:
+        first = client.post(
+            "/v1/chat/completions",
+            json={"model": "mock-model"},
+            headers={"x-ledger-sticky-key": "pinned-scope"},
+        )
+        assert first.status_code == 200
+        assert observed == [
+            (alpha_url, "Bearer slot-secret-alpha"),
+            ("https://bravo.example.test/api/v3/chat/completions", "Bearer slot-secret-bravo"),
+        ]
+        second = client.post(
+            "/v1/chat/completions",
+            json={"model": "mock-model"},
+            headers={"x-ledger-sticky-key": "pinned-scope"},
+        )
+        assert second.status_code == 200
+        entries = list(reversed(client.get("/api/events").json()["events"]))
+        assert [row["http_status"] for row in entries] == [429, 200, 200]
+        assert [row["key_alias"] for row in entries] == ["a", "b", "b"]
+
+    assert observed == [
+        (alpha_url, "Bearer slot-secret-alpha"),
+        ("https://bravo.example.test/api/v3/chat/completions", "Bearer slot-secret-bravo"),
+        ("https://bravo.example.test/api/v3/chat/completions", "Bearer slot-secret-bravo"),
+    ]

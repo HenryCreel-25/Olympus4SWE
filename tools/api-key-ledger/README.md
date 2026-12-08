@@ -41,6 +41,8 @@ constructs upstream authentication with the selected slot. With multiple pools f
 set its ID in `default_pools` or use the named route. A single matching pool becomes the default
 automatically. For OpenAI-compatible pools, a host-only upstream URL defaults to `/v1`.
 A configured path such as `/api/v3` or `/v1beta/openai` is used as the SDK base path.
+Individual key entries may set an optional `base_url` override using the same validation and
+path rules; omitted entries fall back to the pool's `base_url`.
 
 Optional `X-Ledger-Sticky-Key` pins a scope to a healthy slot. Use a short non-secret identifier
 such as a test case ID. SQLite stores its SHA-256 digest. Optional `X-Ledger-Tag` adds
