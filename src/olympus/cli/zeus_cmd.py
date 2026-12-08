@@ -3,18 +3,37 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
 from olympus.cli.session_cmd import build_session_provider
+from olympus.core.contracts import (
+    WorkspaceModeName,
+    ZeusDispatchedRun,
+    ZeusMessage,
+    ZeusThread,
+)
+from olympus.core.global_store import (
+    GlobalStore,
+    GlobalStoreError,
+    open_sqlite_readonly,
+    resolve_olympus_home,
+)
 from olympus.core.store import NotFoundError, RunStore
 from olympus.providers.base import ProviderError
 from olympus.session.contracts import GatePolicyName, StepMode
 from olympus.session.executor import RunExecutionManager
 from olympus.session.runner import SessionConfig, resolve_state_dir
-from olympus.session.zeus import ScopeEnforcement, ZeusConfig, ZeusService
+from olympus.session.zeus import (
+    ScopeEnforcement,
+    ZeusConfig,
+    ZeusService,
+    resolve_zeus_context_snippets,
+)
 
 zeus_app = typer.Typer(
     name="zeus",
@@ -25,6 +44,21 @@ zeus_app = typer.Typer(
 WorkspaceOpt = Annotated[
     Path | None,
     typer.Option("--workspace", "-w", help="Target repository root (defaults to cwd)."),
+]
+ProjectOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--project",
+        "-p",
+        help="Registered global project slug/ID (resolves workspace root and isolated state dir).",
+    ),
+]
+HomeOpt = Annotated[
+    Path | None,
+    typer.Option(
+        "--home",
+        help="Override Olympus home directory (defaults to OLYMPUS_HOME or ~/.olympus).",
+    ),
 ]
 StateDirOpt = Annotated[
     Path | None,
@@ -47,10 +81,156 @@ BaseUrlOpt = Annotated[
 ]
 
 
-def _open_store(workspace: Path | None, state_dir: Path | None) -> tuple[Path, Path, RunStore]:
-    root = (workspace or Path.cwd()).expanduser().resolve()
-    resolved_state = resolve_state_dir(root, state_dir)
-    return root, resolved_state, RunStore(resolved_state / "olympus.db")
+def _resolve_workspace_and_state(
+    workspace: Path | None,
+    state_dir: Path | None,
+    *,
+    project: str | None = None,
+    home: Path | None = None,
+) -> tuple[Path, Path, WorkspaceModeName]:
+    default_workspace_mode: WorkspaceModeName = "brownfield"
+    if project is not None:
+        if workspace is not None:
+            raise ValueError("Pass either --project or --workspace, not both.")
+        global_db = resolve_olympus_home(home) / "global.db"
+        record = GlobalStore(global_db, read_only=True).get_project(project)
+        root = Path(record.root_path).expanduser().resolve()
+        resolved_state = (
+            state_dir.expanduser().resolve()
+            if state_dir is not None
+            else Path(record.state_dir).expanduser().resolve()
+        )
+        default_workspace_mode = record.default_workspace_mode
+    else:
+        root = (workspace or Path.cwd()).expanduser().resolve()
+        resolved_state = resolve_state_dir(root, state_dir)
+    return root, resolved_state, default_workspace_mode
+
+
+def _open_store(
+    workspace: Path | None,
+    state_dir: Path | None,
+    *,
+    project: str | None = None,
+    home: Path | None = None,
+) -> tuple[Path, Path, RunStore, WorkspaceModeName]:
+    root, resolved_state, default_workspace_mode = _resolve_workspace_and_state(
+        workspace, state_dir, project=project, home=home
+    )
+    return root, resolved_state, RunStore(resolved_state / "olympus.db"), default_workspace_mode
+
+
+def _sqlite_table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _read_zeus_threads_readonly(db_path: Path, *, limit: int) -> list[ZeusThread]:
+    if not db_path.is_file():
+        return []
+    conn = open_sqlite_readonly(db_path)
+    try:
+        if not _sqlite_table_exists(conn, "zeus_threads"):
+            return []
+        has_messages = _sqlite_table_exists(conn, "zeus_messages")
+        count_expr = (
+            "(SELECT COUNT(*) FROM zeus_messages m WHERE m.thread_id = t.thread_id)"
+            if has_messages
+            else "0"
+        )
+        rows = conn.execute(
+            f"""
+            SELECT t.*, {count_expr} AS message_count
+            FROM zeus_threads AS t
+            ORDER BY t.pinned DESC, t.updated_at DESC, t.rowid DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [
+            ZeusThread(
+                thread_id=str(row["thread_id"]),
+                workspace_id=row["workspace_id"],
+                workspace_root=row["workspace_root"],
+                title=str(row["title"]),
+                pinned=bool(row["pinned"]),
+                generation=int(row["generation"] or 0),
+                message_count=int(row["message_count"] or 0),
+                created_at=datetime.fromisoformat(str(row["created_at"])),
+                updated_at=datetime.fromisoformat(str(row["updated_at"])),
+            )
+            for row in rows
+        ]
+    finally:
+        conn.close()
+
+
+def _read_zeus_history_readonly(
+    db_path: Path,
+    *,
+    thread_id: str | None,
+    workspace_root: Path,
+    limit: int,
+) -> tuple[str | None, list[ZeusMessage]]:
+    if not db_path.is_file():
+        return thread_id, []
+    conn = open_sqlite_readonly(db_path)
+    try:
+        if not _sqlite_table_exists(conn, "zeus_threads") or not _sqlite_table_exists(
+            conn, "zeus_messages"
+        ):
+            return thread_id, []
+        resolved_id = thread_id
+        if resolved_id is None:
+            canonical = str(workspace_root.expanduser().resolve())
+            scope_key = f"root:{canonical}"
+            row = conn.execute(
+                """
+                SELECT thread_id FROM zeus_threads
+                WHERE scope_key = ?
+                LIMIT 1
+                """,
+                (scope_key,),
+            ).fetchone()
+            if row is None:
+                return None, []
+            resolved_id = str(row["thread_id"])
+
+        rows = conn.execute(
+            """
+            SELECT * FROM zeus_messages
+            WHERE thread_id = ?
+            ORDER BY seq ASC
+            LIMIT ?
+            """,
+            (resolved_id, limit),
+        ).fetchall()
+        messages = [
+            ZeusMessage(
+                message_id=str(row["message_id"]),
+                thread_id=str(row["thread_id"]),
+                seq=int(row["seq"]),
+                role=row["role"],
+                content=str(row["content"]),
+                dispatched_runs=[
+                    ZeusDispatchedRun.model_validate(item)
+                    for item in json.loads(str(row["dispatched_runs_json"] or "[]"))
+                ],
+                tool_trace=list(json.loads(str(row["tool_trace_json"] or "[]"))),
+                token_usage={
+                    str(k): int(v)
+                    for k, v in dict(json.loads(str(row["token_usage_json"] or "{}"))).items()
+                },
+                created_at=datetime.fromisoformat(str(row["created_at"])),
+            )
+            for row in rows
+        ]
+        return resolved_id, messages
+    finally:
+        conn.close()
 
 
 @zeus_app.command("ask")
@@ -68,6 +248,8 @@ def cmd_ask(
         list[str] | None, typer.Option("--constraint", "-c", help="Explicit constraint.")
     ] = None,
     workspace: WorkspaceOpt = None,
+    project: ProjectOpt = None,
+    home: HomeOpt = None,
     state_dir: StateDirOpt = None,
     provider: ProviderOpt = "auto",
     model: ModelOpt = None,
@@ -140,11 +322,15 @@ def cmd_ask(
         raise typer.Exit(code=1)
 
     try:
-        root, resolved_state, store = _open_store(workspace, state_dir)
+        root, resolved_state, store, default_ws_mode = _open_store(
+            workspace, state_dir, project=project, home=home
+        )
         llm = build_session_provider(provider=provider, model=model, base_url=base_url)
-    except (ProviderError, ValueError, OSError) as exc:
+    except (GlobalStoreError, ProviderError, ValueError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
+
+    global_ctx, project_ctx = resolve_zeus_context_snippets(root, olympus_home=home)
 
     resolved_thread = (
         store.get_zeus_thread(thread_id)
@@ -187,11 +373,14 @@ def cmd_ask(
         provider=llm,
         config=ZeusConfig(
             workspace_root=root,
+            default_workspace_mode=default_ws_mode,
             default_scope_enforcement=scope_enforcement,
             stage_driver=stage_driver,
             worker_driver=worker_driver,
             reviewer_driver=reviewer_driver,
             max_dispatches_per_turn=max_dispatches,
+            global_context_snippet=global_ctx,
+            project_context_snippet=project_ctx,
         ),
         run_dispatcher=dispatcher,
         execution_tracker=executor,
@@ -225,13 +414,21 @@ def cmd_ask(
 @zeus_app.command("threads")
 def cmd_threads(
     workspace: WorkspaceOpt = None,
+    project: ProjectOpt = None,
+    home: HomeOpt = None,
     state_dir: StateDirOpt = None,
     limit: Annotated[int, typer.Option("--limit", min=1, max=100)] = 20,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON list.")] = False,
 ) -> None:
     """List persisted workspace-scoped Zeus threads."""
-    _, _, store = _open_store(workspace, state_dir)
-    threads = store.list_zeus_threads(limit=limit)
+    try:
+        _, resolved_state, _ = _resolve_workspace_and_state(
+            workspace, state_dir, project=project, home=home
+        )
+        threads = _read_zeus_threads_readonly(resolved_state / "olympus.db", limit=limit)
+    except (GlobalStoreError, sqlite3.Error, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     if as_json:
         typer.echo(
             json.dumps(
@@ -258,17 +455,26 @@ def cmd_history(
         typer.Argument(help="Zeus thread ID (defaults to current workspace's pinned thread)."),
     ] = None,
     workspace: WorkspaceOpt = None,
+    project: ProjectOpt = None,
+    home: HomeOpt = None,
     state_dir: StateDirOpt = None,
     limit: Annotated[int, typer.Option("--limit", min=1, max=200)] = 50,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON message list.")] = False,
 ) -> None:
     """Show persisted conversation history and dispatched run cards for a Zeus thread."""
-    root, _, store = _open_store(workspace, state_dir)
-    resolved_id = thread_id
-    if resolved_id is None:
-        thread = store.get_or_create_zeus_thread(workspace_root=root)
-        resolved_id = thread.thread_id
-    messages = store.list_zeus_messages(resolved_id, limit=limit)
+    try:
+        root, resolved_state, _ = _resolve_workspace_and_state(
+            workspace, state_dir, project=project, home=home
+        )
+        resolved_id, messages = _read_zeus_history_readonly(
+            resolved_state / "olympus.db",
+            thread_id=thread_id,
+            workspace_root=root,
+            limit=limit,
+        )
+    except (GlobalStoreError, sqlite3.Error, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     if as_json:
         typer.echo(
             json.dumps(
@@ -296,10 +502,16 @@ def cmd_reset(
         typer.Argument(help="Zeus thread ID (defaults to current workspace's pinned thread)."),
     ] = None,
     workspace: WorkspaceOpt = None,
+    project: ProjectOpt = None,
+    home: HomeOpt = None,
     state_dir: StateDirOpt = None,
 ) -> None:
     """Clear persisted messages in a Zeus thread while keeping its pinned workspace binding."""
-    root, _, store = _open_store(workspace, state_dir)
+    try:
+        root, _, store, _ = _open_store(workspace, state_dir, project=project, home=home)
+    except (GlobalStoreError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     resolved_id = thread_id
     if resolved_id is None:
         resolved_id = store.get_or_create_zeus_thread(workspace_root=root).thread_id
@@ -318,10 +530,18 @@ def cmd_cancel(
         str, typer.Option("--reason", help="Cancellation reason recorded in SQLite.")
     ] = "cancelled via olympus zeus cancel",
     workspace: WorkspaceOpt = None,
+    project: ProjectOpt = None,
+    home: HomeOpt = None,
     state_dir: StateDirOpt = None,
 ) -> None:
     """Cancel an active background run dispatched by Zeus."""
-    _, resolved_state, store = _open_store(workspace, state_dir)
+    try:
+        _, resolved_state, store, _ = _open_store(
+            workspace, state_dir, project=project, home=home
+        )
+    except (GlobalStoreError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     manager = RunExecutionManager(mode="subprocess", state_dir=resolved_state)
     cancelled = manager.cancel(run_id, reason=reason, store=store)
     if not cancelled:
