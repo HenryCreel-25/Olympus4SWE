@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,7 @@ if settings.get("capture"):
         "argv": sys.argv[1:],
         "config": tomllib.loads((home / "config.toml").read_text(encoding="utf-8")),
         "home": str(home),
+        "temp_dirs": [os.environ[name] for name in ("TMPDIR", "TEMP", "TMP", "SQLITE_TMPDIR")],
         "unrelated_key": "UNRELATED_API_KEY" in os.environ,
         "prompt_padding": len(settings.get("padding", "")),
     }), encoding="utf-8")
@@ -51,6 +53,20 @@ if settings.get("edit"):
     target.write_text("changed", encoding="utf-8")
 
 emit({"type": "turn.started"})
+auth_message = ""
+if settings.get("auth_generation"):
+    auth_path = home / "auth.json"
+    document = json.loads(auth_path.read_text(encoding="utf-8"))
+    tokens = document["tokens"]
+    expected, rotated = settings["auth_generation"]
+    if tokens["refresh_token"] != "refresh-" + expected:
+        emit({"type": "turn.failed", "error": {"message": "stale login"}})
+        raise SystemExit(1)
+    tokens.update(access_token="access-" + rotated, refresh_token="refresh-" + rotated)
+    replacement = home / "auth.updated"
+    replacement.write_text(json.dumps(document), encoding="utf-8")
+    replacement.replace(auth_path)
+    auth_message = "access-" + rotated
 if settings.get("fail"):
     emit({"type": "turn.failed", "error": {"message": "fixture failure"}})
     raise SystemExit(1)
@@ -79,8 +95,15 @@ if settings.get("tool"):
     emit({"type": "item.started", "item": item})
     emit({"type": "item.updated", "item": item})
     emit({"type": "item.completed", "item": {**item, "exit_code": 0}})
+if settings.get("unexpected_tool"):
+    print("unrelated startup warning", file=sys.stderr, flush=True)
+    item = {"id": "unexpected", "type": settings["unexpected_tool"]}
+    emit({"type": "item.started", "item": item})
+    emit({"type": "turn.failed", "error": {"message": "generic CLI failure"}})
+    time.sleep(5)
 emit({"type": "item.completed", "item": {
-    "id": "reply", "type": "agent_message", "text": "hello " + os.getenv("CODEX_API_KEY", "")}})
+    "id": "reply", "type": "agent_message", "text": "hello " +
+    (auth_message or os.getenv("CODEX_API_KEY", ""))}})
 usage = {"input_tokens": 31, "cached_input_tokens": 20, "output_tokens": 12,
          "reasoning_output_tokens": 5}
 terminal = {"type": "turn.completed", "usage": usage if not settings.get("no_usage") else {}}
@@ -171,6 +194,12 @@ def test_codex_registry_streams_and_settles_once(
     assert child["config"]["model"] == model
     assert '"quoted text"' in child["config"]["developer_instructions"]
     assert "CODEX_*" in child["config"]["shell_environment_policy"]["exclude"]
+    sandbox = child["config"]["sandbox_workspace_write"]
+    private_tmp = str(Path(child["home"]).resolve() / "tmp")
+    assert sandbox["writable_roots"] == [private_tmp]
+    assert sandbox["exclude_tmpdir_env_var"] is True
+    assert sandbox["exclude_slash_tmp"] is True
+    assert child["temp_dirs"] == [private_tmp] * 4
     assert child["prompt_padding"] == 100_000
     assert not child["unrelated_key"]
     assert not Path(child["home"]).exists()
@@ -222,9 +251,143 @@ def test_codex_read_only_and_budget_crossing(tmp_path: Path, fake_cli: CodexDriv
     result = CodexDriver(store=store, run_id=run_id).run_turn(request)
     child = json.loads(capture.read_text(encoding="utf-8"))
     assert "read-only" in child["argv"]
-    assert child["config"]["features"]["shell_tool"] is False
+    assert child["config"]["tools"]["experimental_request_user_input"]["enabled"] is False
+    features = child["config"]["features"]
+    for key in (
+        "shell_tool", "unified_exec", "multi_agent", "multi_agent_v2", "view_image", "sleep_tool",
+        "goals",
+    ):
+        assert features[key] is False
     assert result.stop_reason.startswith("budget_exhausted")
     assert store.get_run(run_id)["budget_ledger"].total_tokens == 43
+
+
+def test_codex_preserves_diff_rejection_when_over_budget(
+    tmp_path: Path, fake_cli: CodexDriver
+) -> None:
+    store, run_id = _store(tmp_path, max_total_tokens=42)
+    request = _request(tmp_path, {"edit": "out-of-scope.txt"}, strict_scope=True)
+    result = CodexDriver(store=store, run_id=run_id).run_turn(request)
+    assert not result.completed
+    assert "Diff Gate rejected" in result.stop_reason
+    assert store.get_run(run_id)["budget_ledger"].total_tokens == 43
+
+
+def test_codex_preserves_result_when_receipt_persistence_fails(
+    tmp_path: Path, fake_cli: CodexDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, run_id = _store(tmp_path)
+    append = store.append_event
+    trace = tmp_path / "trace.jsonl"
+
+    def fail_receipt(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("event_type") == "turn.receipt":
+            raise OSError("private persistence details")
+        return append(*args, **kwargs)
+
+    monkeypatch.setattr(store, "append_event", fail_receipt)
+    result = CodexDriver(store=store, run_id=run_id).run_turn(
+        _request(tmp_path, {}, trace_path=trace)
+    )
+    assert result.completed
+    assert result.receipt["llm"]["total_tokens"] == 43
+    trace_contents = trace.read_text(encoding="utf-8")
+    assert "receipt.persist_error" in trace_contents
+    assert "private persistence details" not in trace_contents
+
+
+@pytest.mark.parametrize(
+    ("item_type", "tool"),
+    [("command_execution", "shell"), ("collab_tool_call", "collab")],
+)
+def test_codex_reports_tool_violation(
+    tmp_path: Path, fake_cli: CodexDriver, item_type: str, tool: str
+) -> None:
+    events: list[str] = []
+    result = fake_cli.run_turn(
+        _request(tmp_path, {"unexpected_tool": item_type}, disable_tools=True),
+        on_event=lambda kind, _: events.append(kind),
+    )
+    assert not result.completed
+    assert result.stop_reason == (
+        f"codex_error: unexpected {tool} tool event while tools are disabled"
+    )
+    assert events == ["receipt"]
+
+
+def _file_login(tmp_path: Path) -> Path:
+    home = tmp_path / "empty-codex-home"
+    home.mkdir()
+    auth = home / "auth.json"
+    auth.write_text(
+        json.dumps(
+            {
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": "access-original",
+                    "refresh_token": "refresh-original",
+                    "id_token": "fixture-id-token",
+                    "account_id": "fixture-account",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return auth
+
+
+def test_codex_persists_rotated_login_before_next_turn(
+    tmp_path: Path, fake_cli: CodexDriver
+) -> None:
+    auth = _file_login(tmp_path)
+    first_output = threading.Event()
+    second_entered = threading.Event()
+    resume_first = threading.Event()
+    trace = tmp_path / "auth-trace.jsonl"
+
+    def pause_first_turn(kind: str, _: dict[str, Any]) -> None:
+        if kind == "text_delta":
+            first_output.set()
+            resume_first.wait(5)
+
+    first = _request(tmp_path, {"auth_generation": ["original", "first"]}, trace_path=trace)
+    second = _request(tmp_path, {"auth_generation": ["first", "second"]}, trace_path=trace)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first_result = pool.submit(fake_cli.run_turn, first, on_event=pause_first_turn)
+        assert first_output.wait(5)
+        second_result = pool.submit(
+            fake_cli.run_turn, second, on_handle=lambda _: second_entered.set()
+        )
+        try:
+            assert second_entered.wait(5)
+            with pytest.raises(TimeoutError):
+                second_result.result(timeout=0.25)
+        finally:
+            resume_first.set()
+        for result in (first_result.result(timeout=10), second_result.result(timeout=10)):
+            assert result.completed, result.stop_reason
+            assert result.final_content == "hello [REDACTED]"
+
+    document = json.loads(auth.read_text(encoding="utf-8"))
+    assert document["tokens"]["refresh_token"] == "refresh-second"
+    assert "access-" not in trace.read_text(encoding="utf-8")
+    assert list(auth.parent.glob(".auth-*")) == []
+
+
+def test_codex_preserves_concurrent_host_login(tmp_path: Path, fake_cli: CodexDriver) -> None:
+    auth = _file_login(tmp_path)
+    newer_login = auth.read_text(encoding="utf-8").replace("original", "external")
+
+    def replace_login(kind: str, _: dict[str, Any]) -> None:
+        if kind == "text_delta":
+            auth.write_text(newer_login, encoding="utf-8")
+
+    result = fake_cli.run_turn(
+        _request(tmp_path, {"auth_generation": ["original", "stale"]}), on_event=replace_login
+    )
+    assert not result.completed
+    assert "login changed during the turn" in result.stop_reason
+    assert auth.read_text(encoding="utf-8") == newer_login
 
 
 def test_codex_cancel_reclaims_child(tmp_path: Path, fake_cli: CodexDriver) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -12,8 +13,8 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager, suppress
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
 
 _INSTALL_HINT = "Install Codex CLI or set OLYMPUS_CODEX_BIN to its executable."
 _SECRET_ENV = re.compile(r"api[_-]?key|token|secret|password|passwd|credential|auth", re.I)
+_OAUTH_TOKEN_FIELDS = ("access_token", "refresh_token", "id_token")
 _TOOL_NAMES = {
     "command_execution": "shell",
     "file_change": "apply_patch",
@@ -41,6 +43,10 @@ _TOOL_NAMES = {
 
 class CodexNotAvailableError(RuntimeError):
     """The Codex executable was missing, unusable, or lacked the required flags."""
+
+
+class _CodexAuthError(RuntimeError):
+    """The local file-based login could not be staged or safely updated."""
 
 
 class _Usage(TypedDict):
@@ -121,37 +127,124 @@ def codex_available(*, binary: str | None = None) -> bool:
     return True
 
 
-def _prepare_runtime(
-    request: DriverTurnRequest, state: Path
-) -> tuple[dict[str, str], tuple[str, ...]]:
+def _auth_document(contents: bytes) -> dict[str, Any]:
+    with suppress(ValueError):
+        document = json.loads(contents)
+        if isinstance(document, dict):
+            return document
+    return {}
+
+
+def _auth_secrets(document: dict[str, Any]) -> set[str]:
+    entries = [document.get("OPENAI_API_KEY"), document.get("personal_access_token")]
+    tokens = document.get("tokens")
+    if isinstance(tokens, dict):
+        entries.extend(tokens.get(key) for key in _OAUTH_TOKEN_FIELDS)
+    return {value for value in entries if isinstance(value, str) and value}
+
+
+def _lock_auth(fd: int) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _save_refreshed_auth(auth: Path, target: Path, original: bytes, refreshed: bytes) -> None:
+    if original == refreshed:
+        return
+    original_tokens = _auth_document(original).get("tokens")
+    rotated_tokens = _auth_document(refreshed).get("tokens")
+    # Only publish a complete OAuth update for the account we started with.
+    if (
+        not isinstance(original_tokens, dict)
+        or not isinstance(rotated_tokens, dict)
+        or not original_tokens.get("refresh_token")
+        or original_tokens.get("account_id") != rotated_tokens.get("account_id")
+        or not all(
+            isinstance(rotated_tokens.get(field), str) and rotated_tokens[field]
+            for field in _OAUTH_TOKEN_FIELDS
+        )
+    ):
+        raise _CodexAuthError("Codex produced an invalid update to its OAuth login")
+    replacement: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=target.parent, prefix=".auth-", delete=False
+        ) as output:
+            replacement = Path(output.name)
+            output.write(refreshed)
+            output.flush()
+            os.fsync(output.fileno())
+        # Older CLI versions and interactive login may update the file without this lock.
+        if auth.resolve() != target or not auth.is_file() or auth.read_bytes() != original:
+            raise _CodexAuthError("Codex login changed during the turn; retry with current login")
+        replacement.replace(target)
+    finally:
+        if replacement is not None:
+            replacement.unlink(missing_ok=True)
+
+
+@contextmanager
+def _isolated_auth(
+    state: Path, api_key: str, cancelled: Callable[[], bool]
+) -> Iterator[set[str]]:
+    if api_key:
+        yield {api_key}
+        return
+    home = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
+    auth = home / "auth.json"
+    if not auth.is_file():
+        yield set()
+        return
+
+    # A stable sidecar serializes Olympus turns using the same file-based login.
+    # Recent Codex CLI versions use this lock for their auth file commits too.
+    scratch_auth = state / "auth.json"
+    with ExitStack() as stack:
+        try:
+            fd = os.open(home / "auth.lock", os.O_CREAT | os.O_RDWR, 0o600)
+            stack.callback(os.close, fd)
+            while True:
+                if cancelled():
+                    break
+                try:
+                    _lock_auth(fd)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                        raise
+                    time.sleep(0.025)
+            target = auth.resolve()
+            original = target.read_bytes() if not cancelled() and auth.is_file() else None
+            if original is not None:
+                scratch_auth.write_bytes(original)
+                scratch_auth.chmod(0o600)
+        except OSError as exc:
+            raise _CodexAuthError("Codex could not stage its file-based login") from exc
+        try:
+            yield _auth_secrets(_auth_document(original)) if original is not None else set()
+        finally:
+            if original is not None:
+                try:
+                    _save_refreshed_auth(auth, target, original, scratch_auth.read_bytes())
+                except OSError as exc:
+                    raise _CodexAuthError("Codex could not save its refreshed login") from exc
+
+
+def _prepare_runtime(request: DriverTurnRequest, state: Path, api_key: str) -> dict[str, str]:
     env = _runtime_env(
         state,
         build_sandbox_env(
             request.workspace_path, host_root=request.env_root, tmp_dir=state / "tmp"
         ),
     )
-    api_key = os.getenv("CODEX_API_KEY") or os.getenv("OPENAI_API_KEY") or ""
-    secrets: list[str] = []
     if api_key:
         env["CODEX_API_KEY"] = api_key
-        secrets.append(api_key)
-    else:
-        # Use standard file-based login without importing the user's Codex settings.
-        original_home = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
-        auth = original_home / "auth.json"
-        if auth.is_file():
-            shutil.copyfile(auth, state / "auth.json")
-            (state / "auth.json").chmod(0o600)
-            with suppress(OSError, ValueError):
-                credentials = json.loads((state / "auth.json").read_bytes())
-                if isinstance(credentials, dict):
-                    tokens = credentials.get("tokens")
-                    entries = [credentials.get("OPENAI_API_KEY")]
-                    if isinstance(tokens, dict):
-                        entries.extend(
-                            tokens.get(k) for k in ("access_token", "refresh_token", "id_token")
-                        )
-                    secrets.extend(value for value in entries if isinstance(value, str) and value)
 
     developer_instructions = request.system_prompt
     if not (request.read_only or request.disable_tools):
@@ -175,6 +268,7 @@ def _prepare_runtime(
         "network_access = false",
         "exclude_tmpdir_env_var = true",
         "exclude_slash_tmp = true",
+        f'writable_roots = [{json.dumps(env["TMPDIR"], ensure_ascii=False)}]',
         "[shell_environment_policy]",
         'exclude = ["CODEX_*", "OPENAI_*"]',
         "[features]",
@@ -182,9 +276,20 @@ def _prepare_runtime(
         "hooks = false",
     ]
     if request.disable_tools:
-        config.append("shell_tool = false")
+        # shell_tool gates registration even where Codex forces unified_exec on.
+        config += [
+            "shell_tool = false",
+            "unified_exec = false",
+            "multi_agent = false",
+            "multi_agent_v2 = false",
+            "view_image = false",
+            "sleep_tool = false",
+            "goals = false",
+            "[tools.experimental_request_user_input]",
+            "enabled = false",
+        ]
     (state / "config.toml").write_text("\n".join(config) + "\n", encoding="utf-8")
-    return env, tuple(sorted(set(secrets), key=len, reverse=True))
+    return env
 
 
 def _parse_usage(value: object) -> _Usage | None:
@@ -294,6 +399,7 @@ class _CodexTurn:
         self.started = False
         self.completed = False
         self.failed = False
+        self.blocked_tool: str | None = None
         self.error_message = ""
         self.returncode: int | None = None
         self.final_content = ""
@@ -301,10 +407,16 @@ class _CodexTurn:
         self.events: list[dict[str, Any]] = []
         self.started_tools: dict[str, float] = {}
         self.finished_tools: set[str] = set()
-        self.secrets: tuple[str, ...] = ()
+        self.secrets: set[str] = set()
+        self.runtime_auth_path: Path | None = None
 
     def redact(self, text: str) -> str:
-        for secret in self.secrets:
+        if self.runtime_auth_path is not None:
+            with suppress(OSError):
+                self.secrets.update(
+                    _auth_secrets(_auth_document(self.runtime_auth_path.read_bytes()))
+                )
+        for secret in sorted(self.secrets, key=len, reverse=True):
             text = text.replace(secret, "[REDACTED]")
         return text
 
@@ -372,9 +484,15 @@ class _CodexTurn:
             return
         # File-backed stdio keeps long prompts out of argv and prevents EOF from
         # depending on descendants closing inherited pipe handles.
-        with tempfile.TemporaryDirectory(prefix="olympus-codex-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="olympus-codex-") as tmp, ExitStack() as runtime:
             state = Path(tmp)
-            env, self.secrets = _prepare_runtime(self.request, state)
+            api_key = os.getenv("CODEX_API_KEY") or os.getenv("OPENAI_API_KEY") or ""
+            env = _prepare_runtime(self.request, state, api_key)
+            self.secrets = runtime.enter_context(
+                _isolated_auth(state, api_key, lambda: self.cancelled)
+            )
+            if not api_key:
+                self.runtime_auth_path = state / "auth.json"
             output_path = state / "stdout.jsonl"
             with (
                 tempfile.TemporaryFile(dir=state) as prompt,
@@ -437,7 +555,7 @@ class _CodexTurn:
                                 self.job = None
                         self.process = None
                         self.finished = True
-                if self.returncode and not self.error_message:
+                if self.returncode and not self.error_message and self.blocked_tool is None:
                     size = errors.seek(0, os.SEEK_END)
                     errors.seek(max(0, size - 4096))
                     lines = errors.read().decode("utf-8", errors="replace").strip().splitlines()
@@ -484,8 +602,10 @@ class _CodexTurn:
             return
         if self.request.disable_tools:
             self.failed = True
-            with self.lock:
-                self._terminate_process()
+            if self.blocked_tool is None:
+                self.blocked_tool = tool
+                with self.lock:
+                    self._terminate_process()
             return
         payload = {
             "actor": self.request.actor,
@@ -551,7 +671,10 @@ class CodexDriver:
                 # callers that invoke the Driver directly without going through Stage 2.
                 sandbox = SandboxHandle(request.env_root, request.workspace_path, None, False)
                 baseline = snapshot_sandbox_state(sandbox)
-                turn.execute(on_handle)
+                try:
+                    turn.execute(on_handle)
+                except _CodexAuthError as exc:
+                    reason = f"codex_error: {exc}"
                 if turn.launched and not turn.cancelled:
                     read_only = request.read_only or request.disable_tools
                     gate = run_diff_gate(
@@ -592,10 +715,15 @@ class CodexDriver:
             turn.emit("llm", usage_event)
         if turn.cancelled:
             reason = "cancelled"
-        elif over_budget:
+        elif not reason and over_budget:
             reason = "budget_exhausted: Codex exceeded configured token budget"
         elif not reason and (turn.failed or turn.returncode != 0 or not turn.completed):
-            detail = turn.error_message or f"no successful terminal event (exit {turn.returncode})"
+            if turn.blocked_tool is not None:
+                detail = f"unexpected {turn.blocked_tool} tool event while tools are disabled"
+            else:
+                detail = turn.error_message or (
+                    f"no successful terminal event (exit {turn.returncode})"
+                )
             reason = f"codex_error: {detail}"
         elif not reason and turn.usage is None:
             reason = "codex_error: terminal token usage missing or invalid"
@@ -604,13 +732,16 @@ class CodexDriver:
             turn_id=new_id("turn"), actor=request.actor, task_id=request.task_id, events=turn.events
         )
         if store is not None and run_id is not None:
-            store.append_event(
-                run_id=run_id,
-                stage="orchestrate",
-                event_type="turn.receipt",
-                actor=request.actor,
-                payload=receipt,
-            )
+            try:
+                store.append_event(
+                    run_id=run_id,
+                    stage="orchestrate",
+                    event_type="turn.receipt",
+                    actor=request.actor,
+                    payload=receipt,
+                )
+            except Exception as exc:  # noqa: BLE001 - preserve the turn outcome
+                turn.trace("receipt.persist_error", error=type(exc).__name__)
         turn.emit("receipt", receipt)
         usage = turn.usage
         return TurnOutcome(
