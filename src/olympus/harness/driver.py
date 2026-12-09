@@ -56,7 +56,7 @@ def _reject_native_spec(spec: str) -> str:
     return cleaned
 
 
-_RESERVED_DRIVER_NAMES: frozenset[str] = frozenset({"native", "auto", "pi", "opencode"})
+_RESERVED_DRIVER_NAMES: frozenset[str] = frozenset({"native", "auto", "pi", "opencode", "codex"})
 _EXTRA_DRIVERS_LOCK = threading.Lock()
 _EXTRA_EXTERNAL_DRIVERS: dict[
     str, tuple[ExternalDriverFactory, DriverAvailabilityProbe | None]
@@ -448,6 +448,7 @@ def default_driver_factories(
     model_provider: ModelProviderFactory | None = None,
 ) -> dict[str, DriverFactory]:
     """Lazily build the external drivers shipped with Olympus (never at import time)."""
+    from olympus.harness.codex import CodexDriver
     from olympus.harness.opencode import OpenCodeDriver
     from olympus.harness.pi import PiDriver
 
@@ -456,6 +457,7 @@ def default_driver_factories(
     thinking_level = settings.thinking_level
     context_window = settings.context_window
     factories: dict[str, DriverFactory] = {
+        "codex": lambda: CodexDriver(store=store, run_id=run_id),
         "pi": lambda: PiDriver(
             store=store,
             run_id=run_id,
